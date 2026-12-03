@@ -1,8 +1,11 @@
 __pycache__/
 *.py[cod]
+*.egg-info/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+.venv/
 .ssh_sftp_mcp/
+.remctl_mcp/
 .mcp.json
 mcp.json

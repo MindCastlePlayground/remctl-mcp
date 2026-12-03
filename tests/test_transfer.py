@@ -12,8 +12,8 @@ from pathlib import Path
 
 import asyncssh
 
-from ssh_sftp_mcp.models import ServerInfo
-from ssh_sftp_mcp.transfer import AsyncTransfer
+from remctl_mcp.models import ServerInfo
+from remctl_mcp.transfer import AsyncTransfer
 
 
 class TransferKey:

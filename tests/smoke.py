@@ -9,39 +9,40 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock
 
-from ssh_sftp_mcp.constants import CommandStatus, ExecMode, Field, JsonKey, Limits, Msg, Origin, RpcError, RpcMethod, RpcValue, ServiceCmd, ServiceFile, ServiceName, SessionStatus, Text, Tool, TransferMethod
-from ssh_sftp_mcp.models import CommandInfo, ServerInfo
-from ssh_sftp_mcp.rpc import McpServer, StdioApp, StdioClosed
-from ssh_sftp_mcp.service_client import ServiceConfig, ServiceWire, ToolClient
-from ssh_sftp_mcp.service_host import ServiceHost, ServiceSpec
-from ssh_sftp_mcp.session import SessionManager, SshSession
-from ssh_sftp_mcp.store import ServerStore
-from ssh_sftp_mcp.tools import ToolCatalog, ToolFacade, ToolService
+from remctl_mcp.constants import CommandStatus, ExecMode, Field, JsonKey, Limits, Msg, Origin, RpcError, RpcMethod, RpcValue, ServiceCmd, ServiceFile, ServiceName, SessionStatus, Text, Tool, TransferMethod
+from remctl_mcp.models import CommandInfo, ServerInfo
+from remctl_mcp.rpc import McpServer, StdioApp, StdioClosed
+from remctl_mcp.service_client import ServiceConfig, ServiceWire, ToolClient
+from remctl_mcp.service_host import ServiceHost, ServiceSpec
+from remctl_mcp.session import SessionManager, SshSession
+from remctl_mcp.store import ServerStore
+from remctl_mcp.tools import ToolCatalog, ToolFacade, ToolService
 
 
 class SmokeTest(unittest.TestCase):
     def test_catalog_has_required_tools(self):
         names = {item[JsonKey.name] for item in ToolCatalog.list()}
-        self.assertIn(Tool.register, names)
-        self.assertIn(Tool.update, names)
-        self.assertIn(Tool.delete, names)
-        self.assertIn(Tool.connect, names)
-        self.assertIn(Tool.once, names)
-        self.assertIn(Tool.sessions, names)
-        self.assertIn(Tool.close, names)
-        self.assertIn(Tool.send, names)
-        self.assertIn(Tool.send_many, names)
-        self.assertIn(Tool.output, names)
-        self.assertIn(Tool.upload, names)
-        self.assertIn(Tool.download, names)
-        self.assertIn(Tool.version, names)
-        self.assertIn(Tool.service_start, names)
+        expected = {
+            Tool.host_upsert,
+            Tool.host_delete,
+            Tool.host_list,
+            Tool.session_open,
+            Tool.session_send,
+            Tool.session_send_many,
+            Tool.session_read,
+            Tool.session_info,
+            Tool.session_close,
+            Tool.exec,
+            Tool.file_upload,
+            Tool.file_download,
+        }
+        self.assertEqual(names, expected)
 
     def test_catalog_guides_interactive_session_ids(self):
         items = {item[JsonKey.name]: item for item in ToolCatalog.list()}
-        for name in (Tool.connect, Tool.send, Tool.output):
-            self.assertIn(Field.session_id, items[name][JsonKey.description])
-        self.assertIn("not recommended", items[Tool.once][JsonKey.description])
+        self.assertIn(Field.session_id, items[Tool.session_open][JsonKey.description])
+        self.assertIn(JsonKey.annotations, items[Tool.session_open])
+        self.assertIn(JsonKey.annotations, items[Tool.exec])
 
     def test_old_tool_names_are_not_compatible(self):
         service = ToolService(object())
@@ -122,7 +123,7 @@ class SmokeTest(unittest.TestCase):
     def test_tool_result_shape(self):
         with tempfile.TemporaryDirectory() as tmp:
             service = ToolService(SessionManager(ServerStore(Path(tmp))))
-            res = service.call(Tool.register, {
+            res = service.call(Tool.host_upsert, {
                 Field.ip: "127.0.0.1",
                 Field.port: 22,
                 Field.username: "u",
@@ -195,10 +196,10 @@ class SmokeTest(unittest.TestCase):
 
         proc = Proc()
         client = Client(proc)
-        res = client.call(Tool.servers, {})
+        res = client.call(Tool.host_list, {})
         self.assertEqual(proc.ready_count, 1)
         self.assertEqual(client.req[Field.command], ServiceCmd.call)
-        self.assertEqual(client.req[JsonKey.name], Tool.servers)
+        self.assertEqual(client.req[JsonKey.name], Tool.host_list)
         self.assertFalse(res[JsonKey.is_error])
 
     def test_service_wire_waits_for_long_tool_response(self):
@@ -257,7 +258,7 @@ class SmokeTest(unittest.TestCase):
             JsonKey.jsonrpc: RpcValue.version,
             JsonKey.id: 7,
             JsonKey.method: RpcMethod.tools_call,
-            JsonKey.params: {JsonKey.name: Tool.servers, JsonKey.arguments: {}},
+            JsonKey.params: {JsonKey.name: Tool.host_list, JsonKey.arguments: {}},
         })
         result = res[JsonKey.result]
         self.assertTrue(result[JsonKey.is_error])
@@ -288,7 +289,7 @@ class SmokeTest(unittest.TestCase):
 
         manager = Manager()
         service = ToolService(manager)
-        res = service.call(Tool.send_many, {
+        res = service.call(Tool.session_send_many, {
             Field.items: [
                 {Field.session_id: "s1", Field.input: "pwd"},
                 {Field.session_id: "s2", Field.input: "whoami"},
@@ -314,7 +315,7 @@ class SmokeTest(unittest.TestCase):
                 }
 
         service = ToolService(Manager())
-        res = service.call(Tool.send_many, {
+        res = service.call(Tool.session_send_many, {
             Field.items: [
                 {Field.session_id: "ok", Field.input: "pwd"},
                 {Field.session_id: "bad", Field.input: "pwd"},
@@ -345,7 +346,7 @@ class SmokeTest(unittest.TestCase):
                 }
 
         service = ToolService(Manager())
-        res = service.call(Tool.once, {
+        res = service.call(Tool.exec, {
             Field.ip: "127.0.0.1",
             Field.port: 22,
             Field.username: "u",
@@ -549,160 +550,52 @@ class SmokeTest(unittest.TestCase):
         finally:
             sys.stdout = old
 
-    def test_shell_upload_streams_file_chunks(self):
-        class WriteChannel:
+    def test_ssh_auth_kwargs_supports_password_key_and_agent(self):
+        from remctl_mcp.drivers.ssh import SshAuth
+
+        pw = SshAuth.kwargs(ServerInfo("10.0.0.1", 22, "u", "secret"))
+        self.assertEqual(pw["password"], "secret")
+        self.assertEqual(pw["client_keys"], [])
+        self.assertIsNone(pw["agent_path"])
+
+        key = SshAuth.kwargs(ServerInfo("10.0.0.1", 22, "u", "", key_path="/tmp/id_ed25519"))
+        self.assertNotIn("password", key)
+        self.assertEqual(key["client_keys"], ["/tmp/id_ed25519"])
+        self.assertIsNone(key["agent_path"])
+
+        old_sock = os.environ.get("SSH_AUTH_SOCK")
+        os.environ["SSH_AUTH_SOCK"] = "/tmp/agent.sock"
+        try:
+            agent = SshAuth.kwargs(ServerInfo("10.0.0.1", 22, "u", "", use_agent=True))
+        finally:
+            if old_sock is None:
+                os.environ.pop("SSH_AUTH_SOCK", None)
+            else:
+                os.environ["SSH_AUTH_SOCK"] = old_sock
+        self.assertIsNone(agent["client_keys"])
+        self.assertEqual(agent["agent_path"], "/tmp/agent.sock")
+
+    def test_ssh_session_once_uses_driver_exec(self):
+        class FakeDriver:
             def __init__(self):
-                self.timeout = "unset"
-
-            def settimeout(self, timeout):
-                self.timeout = timeout
-
-            def shutdown_write(self):
-                return None
-
-        class Stdin:
-            def __init__(self):
-                self.channel = WriteChannel()
-                self.writes = []
-
-            def write(self, data):
-                self.writes.append(len(data))
-
-        class ExitChannel:
-            def __init__(self):
-                self.timeout = "unset"
-
-            def settimeout(self, timeout):
-                self.timeout = timeout
-
-            def recv_exit_status(self):
-                return 0
-
-        class Stdout:
-            def __init__(self):
-                self.channel = ExitChannel()
-
-            def read(self):
-                return b""
-
-        class Stderr:
-            def read(self):
-                return b""
-
-        class Net:
-            def __init__(self):
-                self.stdin = Stdin()
-                self.timeout = "unset"
+                self.commands = []
 
             def alive(self):
                 return True
 
-            def exec(self, command):
-                self.command = command
-                self.timeout = Limits.transfer_timeout
-                return self.stdin, Stdout(), Stderr()
+            def exec(self, command, timeout=None):
+                self.commands.append((command, timeout))
+                return "hello\n", "", 0
 
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "large.bin"
-            path.write_bytes(b"x" * (Limits.file_chunk + 3))
-            net = Net()
-            session = SshSession(ServerInfo("127.0.0.1", 22, "u", "p"), Origin.temporary)
-            session.status = SessionStatus.connected
-            session.net = net
-            size = session.shell_upload(str(path), "/tmp/large.bin")
-        self.assertEqual(size, Limits.file_chunk + 3)
-        self.assertEqual(net.stdin.writes, [Limits.file_chunk, 3])
-        self.assertIsNone(net.timeout)
-        self.assertIsNone(net.stdin.channel.timeout)
-
-    def test_sftp_download_uses_bounded_prefetch(self):
-        class Sftp:
-            def __init__(self):
-                self.prefetch = None
-                self.max_prefetch = None
-
-            def get(self, remote_path, local_path, prefetch=True, max_concurrent_prefetch_requests=None):
-                self.remote_path = remote_path
-                self.local_path = local_path
-                self.prefetch = prefetch
-                self.max_prefetch = max_concurrent_prefetch_requests
-                Path(local_path).write_bytes(b"ok")
-
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "large.bin"
-            sftp = Sftp()
-            session = SshSession(ServerInfo("127.0.0.1", 22, "u", "p"), Origin.temporary)
-            size = session.sftp_download(sftp, "/tmp/large.bin", str(path))
-            saved_size = path.stat().st_size
-        self.assertEqual(size, 2)
-        self.assertEqual(saved_size, 2)
-        self.assertEqual(sftp.remote_path, "/tmp/large.bin")
-        self.assertTrue(sftp.prefetch)
-        self.assertEqual(sftp.max_prefetch, Limits.sftp_prefetch)
-
-    def test_shell_download_streams_file_chunks(self):
-        class Stdin:
-            def __init__(self):
-                self.closed = False
-                self.channel = ExitChannel()
-
-            def close(self):
-                self.closed = True
-
-        class ExitChannel:
-            def __init__(self):
-                self.timeout = "unset"
-
-            def settimeout(self, timeout):
-                self.timeout = timeout
-
-            def recv_exit_status(self):
-                return 0
-
-        class Stdout:
-            def __init__(self, chunks):
-                self.chunks = chunks
-                self.reads = []
-                self.channel = ExitChannel()
-
-            def read(self, size=-1):
-                self.reads.append(size)
-                if self.chunks:
-                    return self.chunks.pop(0)
-                return b""
-
-        class Stderr:
-            def read(self):
-                return b""
-
-        class Net:
-            def __init__(self):
-                self.stdin = Stdin()
-                self.stdout = Stdout([b"x" * Limits.file_chunk, b"y" * 3])
-                self.timeout = "unset"
-
-            def alive(self):
-                return True
-
-            def exec(self, command):
-                self.command = command
-                self.timeout = Limits.transfer_timeout
-                return self.stdin, self.stdout, Stderr()
-
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "large.bin"
-            net = Net()
-            session = SshSession(ServerInfo("127.0.0.1", 22, "u", "p"), Origin.temporary)
-            session.status = SessionStatus.connected
-            session.net = net
-            size = session.shell_download("/tmp/large.bin", str(path))
-            saved_size = path.stat().st_size
-        self.assertEqual(size, Limits.file_chunk + 3)
-        self.assertEqual(saved_size, Limits.file_chunk + 3)
-        self.assertEqual(net.stdout.reads, [Limits.file_chunk, Limits.file_chunk, Limits.file_chunk])
-        self.assertIsNone(net.timeout)
-        self.assertIsNone(net.stdin.channel.timeout)
-        self.assertIsNone(net.stdout.channel.timeout)
+        driver = FakeDriver()
+        session = SshSession(ServerInfo("127.0.0.1", 22, "u", "p"), Origin.temporary)
+        session.status = SessionStatus.connected
+        session.net = driver
+        res = session.once("echo hello", ExecMode.host, {})
+        self.assertTrue(res[Field.ok])
+        self.assertEqual(res[Field.output], "hello\n")
+        self.assertEqual(res[Field.exit_code], 0)
+        self.assertEqual(driver.commands[0][0], "echo hello")
 
     def test_transfer_failure_is_not_retried_as_unverified_shell_upload(self):
         with tempfile.TemporaryDirectory() as tmp:

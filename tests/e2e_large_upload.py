@@ -5,8 +5,8 @@ import shutil
 import time
 from pathlib import Path
 
-from ssh_sftp_mcp.constants import CommandStatus, ExecMode, Field, JsonKey, Tool
-from ssh_sftp_mcp.tools import ToolFactory
+from remctl_mcp.constants import CommandStatus, ExecMode, Field, JsonKey, Tool
+from remctl_mcp.tools import ToolFactory
 
 
 class EnvName:

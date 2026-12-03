@@ -3,7 +3,7 @@ import os
 import sys
 from pathlib import Path
 
-from .constants import Log, Store, Text
+from .constants import Env, Log, Store, Text
 
 
 class CloseFileHandler(logging.Handler):
@@ -28,7 +28,8 @@ class LogFactory:
     @classmethod
     def setup(cls, root: Path | None = None) -> logging.Logger:
         logger = logging.getLogger(Log.name)
-        level = getattr(logging, os.environ.get(Log.level, Log.default).upper(), logging.INFO)
+        level_name = Env.get(Log.level, Log.legacy_level, Log.default) or Log.default
+        level = getattr(logging, level_name.upper(), logging.INFO)
         logger.setLevel(level)
         logger.propagate = False
         formatter = logging.Formatter(Log.fmt, Log.date)

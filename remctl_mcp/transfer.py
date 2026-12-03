@@ -10,8 +10,9 @@ from pathlib import Path
 
 import asyncssh
 
-from ssh_sftp_mcp.models import ServerInfo
-from ssh_sftp_mcp.transfer_constants import TransferError, TransferMode, TransferOption, TransferResult
+from remctl_mcp.drivers.ssh import SshAuth
+from remctl_mcp.models import ServerInfo
+from remctl_mcp.transfer_constants import TransferError, TransferMode, TransferOption, TransferResult
 
 
 class AsyncTransfer:
@@ -44,12 +45,7 @@ class AsyncTransfer:
             remote = './' + remote
         if not upload:
             local.parent.mkdir(parents=True, exist_ok=True)
-        async with asyncssh.connect(
-            self.info.ip, port=self.info.port, username=self.info.username,
-            password=self.info.password, known_hosts=None, config=None,
-            agent_path=None, client_keys=[], login_timeout=15, connect_timeout=20,
-            keepalive_interval=30,
-        ) as conn:
+        async with asyncssh.connect(**SshAuth.kwargs(self.info)) as conn:
             try:
                 sftp = await conn.start_sftp_client()
             except (asyncssh.ChannelOpenError, asyncssh.SFTPNoConnection):

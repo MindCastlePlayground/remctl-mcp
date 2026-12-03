@@ -15,11 +15,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from ssh_sftp_mcp.constants import CommandStatus, ExecMode, Field, JsonKey, LiveConfigKey, LiveEnv, LiveMarker, LiveName, LiveRole, SessionStatus, Text, Tool
-from ssh_sftp_mcp.models import ServerInfo
-from ssh_sftp_mcp.session import SessionManager
-from ssh_sftp_mcp.store import ServerStore
-from ssh_sftp_mcp.tools import ToolService
+from remctl_mcp.constants import CommandStatus, ExecMode, Field, JsonKey, LiveConfigKey, LiveEnv, LiveMarker, LiveName, LiveRole, SessionStatus, Text, Tool
+from remctl_mcp.models import ServerInfo
+from remctl_mcp.session import SessionManager
+from remctl_mcp.store import ServerStore
+from remctl_mcp.tools import ToolService
 
 
 class LiveDefault:

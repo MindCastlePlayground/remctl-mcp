@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# ssh_sftp_mcp 一键安装脚本 (Linux / macOS)
+# remctl-mcp 一键安装脚本 (Linux / macOS)
 # 用法: chmod +x setup.sh && ./setup.sh
 
 set -euo pipefail
@@ -11,12 +11,12 @@ CYAN='\033[0;36m'
 NC='\033[0m'
 
 echo -e "${CYAN}============================================${NC}"
-echo -e "${CYAN}  ssh_sftp_mcp MCP Server Setup${NC}"
+echo -e "${CYAN}  remctl-mcp MCP Server Setup${NC}"
 echo -e "${CYAN}============================================${NC}"
 echo ""
 
 # --- 1. 检查 Python ---
-echo -e "${YELLOW}[1/5] 检查 Python 环境...${NC}"
+echo -e "${YELLOW}[1/4] 检查 Python 环境...${NC}"
 PYTHON=""
 for cmd in python3 python; do
     if command -v "$cmd" &>/dev/null; then
@@ -34,60 +34,49 @@ if [ -z "$PYTHON" ]; then
     exit 1
 fi
 
-# --- 2. 安装 Python 依赖 ---
+# --- 2. 安装 remctl-mcp 包与依赖 (asyncssh, pypsrp) ---
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-echo -e "${YELLOW}[2/5] 安装 netmiko、asyncssh、pypsrp、pywinrm...${NC}"
-if "$PYTHON" -m pip install -r "$SCRIPT_DIR/requirements.txt" --quiet 2>/dev/null; then
-    echo -e "  ${GREEN}[OK] netmiko、asyncssh、pypsrp、pywinrm 已安装${NC}"
+echo -e "${YELLOW}[2/4] 安装 remctl-mcp (asyncssh, pypsrp)...${NC}"
+if "$PYTHON" -m pip install -e "$SCRIPT_DIR" --quiet 2>/dev/null; then
+    echo -e "  ${GREEN}[OK] remctl-mcp 已安装${NC}"
 else
     echo -e "  ${YELLOW}尝试用户级安装...${NC}"
-    "$PYTHON" -m pip install --user -r "$SCRIPT_DIR/requirements.txt" --quiet
-    echo -e "  ${GREEN}[OK] Python 依赖已安装 (user)${NC}"
+    "$PYTHON" -m pip install --user -e "$SCRIPT_DIR" --quiet
+    echo -e "  ${GREEN}[OK] remctl-mcp 已安装 (user)${NC}"
 fi
 
-# --- 3. 确定路径 ---
-PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
-MCP_CWD="$PROJECT_ROOT"
-
-echo -e "${YELLOW}[3/5] 项目路径: $MCP_CWD${NC}"
-
-# --- 4. 创建状态目录 ---
-STATE_DIR="$MCP_CWD/.ssh_sftp_mcp"
+# --- 3. 创建默认状态目录 ---
+STATE_DIR="${REMCTL_MCP_HOME:-$HOME/.remctl_mcp}"
 if [ ! -d "$STATE_DIR" ]; then
     mkdir -p "$STATE_DIR"
-    echo -e "${GREEN}[4/5] 创建状态目录: $STATE_DIR${NC}"
+    echo -e "${GREEN}[3/4] 创建状态目录: $STATE_DIR${NC}"
 else
-    echo -e "${GREEN}[4/5] 状态目录已存在: $STATE_DIR${NC}"
+    echo -e "${GREEN}[3/4] 状态目录已存在: $STATE_DIR${NC}"
 fi
 
-# --- 5. 生成 MCP 配置文件 ---
-echo -e "${YELLOW}[5/5] 生成 MCP 配置文件...${NC}"
+# --- 4. 生成 MCP 配置文件 (无需 cwd) ---
+echo -e "${YELLOW}[4/4] 生成 MCP 配置文件...${NC}"
 
-# 5a. Claude Code 配置 (.mcp.json)
-CLAUDE_CONFIG="$PROJECT_ROOT/.mcp.json"
+CLAUDE_CONFIG="$SCRIPT_DIR/.mcp.json"
 cat > "$CLAUDE_CONFIG" << EOF
 {
   "mcpServers": {
-    "ssh-sftp-mcp": {
-      "command": "$PYTHON",
-      "args": ["-m", "ssh_sftp_mcp"],
-      "cwd": "$MCP_CWD"
+    "remctl": {
+      "command": "remctl-mcp"
     }
   }
 }
 EOF
 echo -e "  ${GREEN}[OK] Claude Code 配置: $CLAUDE_CONFIG${NC}"
 
-# 5b. OpenCode 配置 (opencode.json)
-OPENCODE_CONFIG="$PROJECT_ROOT/opencode.json"
+OPENCODE_CONFIG="$SCRIPT_DIR/opencode.json"
 cat > "$OPENCODE_CONFIG" << EOF
 {
   "\$schema": "https://opencode.ai/config.json",
   "mcp": {
-    "ssh-sftp-mcp": {
+    "remctl": {
       "type": "local",
-      "command": ["$PYTHON", "-m", "ssh_sftp_mcp"],
-      "cwd": "$MCP_CWD",
+      "command": ["remctl-mcp"],
       "enabled": true
     }
   }
@@ -95,25 +84,18 @@ cat > "$OPENCODE_CONFIG" << EOF
 EOF
 echo -e "  ${GREEN}[OK] OpenCode 配置:    $OPENCODE_CONFIG${NC}"
 
-# --- 完成 ---
 echo ""
 echo -e "${CYAN}============================================${NC}"
 echo -e "${GREEN}  安装完成！${NC}"
 echo -e "${CYAN}============================================${NC}"
 echo ""
-echo "Claude Code:  项目根目录已生成 .mcp.json，重启 Claude Code 即可使用。"
-echo "OpenCode:     项目根目录已生成 opencode.json，重启 OpenCode 即可使用。"
-echo ""
-echo "手动测试:     cd $MCP_CWD && $PYTHON -m ssh_sftp_mcp"
-echo "配置目录:     $PROJECT_ROOT"
-echo "状态目录:     $STATE_DIR"
+echo "手动测试: remctl-mcp"
+echo "状态目录: $STATE_DIR"
 echo ""
 
-# 可选：验证模块导入
 echo -e "${YELLOW}验证模块导入...${NC}"
-cd "$MCP_CWD"
-if "$PYTHON" -c "from ssh_sftp_mcp.constants import Meta; print(f'  [OK] {Meta.name} v{Meta.version} 可正常导入')" 2>/dev/null; then
+if "$PYTHON" -c "from remctl_mcp.constants import Meta; print(f'  [OK] {Meta.name} v{Meta.version} 可正常导入')" 2>/dev/null; then
     true
 else
-    echo -e "  ${YELLOW}[WARN] 模块导入失败，请检查 cwd 路径是否正确${NC}"
+    echo -e "  ${YELLOW}[WARN] 模块导入失败，请检查 Python PATH${NC}"
 fi

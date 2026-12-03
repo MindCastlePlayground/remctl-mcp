@@ -2,8 +2,8 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-from ssh_sftp_mcp.constants import Auth, Default, ExecMode, Field, Limits, Msg, Protocol, Tool, WinrmDefault
-from ssh_sftp_mcp.winrm import Flags
+from remctl_mcp.constants import Auth, Default, ExecMode, Field, Limits, Msg, Protocol, Tool, WinrmDefault
+from remctl_mcp.winrm import Flags
 
 
 class BatchExec:
@@ -54,7 +54,7 @@ class ToolApi:
         self.manager = manager
 
     @staticmethod
-    def proto(args: dict, default: str) -> str:
+    def proto(args: dict, default: str = Protocol.ssh.value) -> str:
         value = str(args.get(Field.protocol, default))
         if value not in (Protocol.ssh.value, Protocol.winrm.value):
             raise ValueError(Msg.bad_protocol)
@@ -69,99 +69,107 @@ class ToolApi:
             raise ValueError(Msg.bad_auth)
         return value
 
+    @staticmethod
+    def default_port(protocol: str, ssl: bool) -> int:
+        if protocol == Protocol.winrm.value:
+            return WinrmDefault.https if ssl else WinrmDefault.port
+        return Default.port
+
     def route(self, name: str, args: dict) -> dict | list:
-        if name == Tool.register:
-            return self.manager.reg(
-                str(args[Field.ip]),
-                int(args[Field.port]),
-                str(args[Field.username]),
-                str(args[Field.password]),
-                self.proto(args, Protocol.ssh.value),
-                Flags.on(args.get(Field.ssl), False),
-                self.auth(args),
-            )
-        if name == Tool.winrm_register:
-            port = int(args.get(Field.port, WinrmDefault.port))
-            return self.manager.reg(
+        if name == Tool.host_upsert:
+            protocol = self.proto(args, Protocol.ssh.value)
+            ssl = Flags.on(args.get(Field.ssl), False)
+            port_raw = args.get(Field.port)
+            port = int(port_raw) if port_raw is not None else self.default_port(protocol, ssl)
+            if protocol == Protocol.winrm.value and Field.ssl not in args and port == WinrmDefault.https:
+                ssl = True
+            return self.manager.upsert(
                 str(args[Field.ip]),
                 port,
                 str(args[Field.username]),
-                str(args[Field.password]),
-                Protocol.winrm.value,
-                Flags.on(args.get(Field.ssl), port == WinrmDefault.https),
-                self.auth(args),
-            )
-        if name == Tool.update:
-            protocol = self.proto(args, "") if Field.protocol in args else None
-            if protocol == "":
-                protocol = None
-            return self.manager.upd(
-                str(args[Field.old_ip]),
-                str(args[Field.ip]),
-                int(args[Field.port]),
-                str(args[Field.username]),
-                str(args[Field.password]),
+                str(args.get(Field.password, "")),
                 protocol,
-                Flags.on(args.get(Field.ssl), False) if Field.ssl in args else None,
-                self.auth(args) if Field.auth in args else None,
+                ssl,
+                self.auth(args),
+                str(args.get(Field.key_path, "")),
+                Flags.on(args.get(Field.use_agent), False),
+                str(args.get(Field.tag, "")),
+                str(args[Field.rename_from]) if args.get(Field.rename_from) else None,
             )
-        if name == Tool.delete:
-            return self.manager.delete(str(args[Field.ip]))
-        if name in (Tool.connect, Tool.winrm_connect):
-            return self.manager.conn(str(args[Field.ip]))
-        if name in (Tool.once, Tool.winrm_once):
-            mode = ExecMode(str(args.get(Field.mode, ExecMode.host.value)))
-            opts = dict(args)
-            if name == Tool.winrm_once:
-                opts[Field.protocol] = Protocol.winrm.value
-            return self.manager.once(
-                str(args[Field.ip]),
-                int(args.get(Field.port, WinrmDefault.port if name == Tool.winrm_once else Default.port)),
-                str(args[Field.username]),
-                str(args[Field.password]),
-                str(args[Field.command]),
-                mode,
-                opts,
-            )
-        if name in (Tool.sessions, Tool.winrm_sessions):
-            return {Field.sessions: self.manager.list(str(args[Field.ip]))}
-        if name in (Tool.close, Tool.winrm_close):
-            return {Field.sessions: self.manager.close(str(args[Field.ip]), args.get(Field.session_id))}
-        if name in (Tool.send, Tool.winrm_send):
+        if name == Tool.host_delete:
+            return self.manager.delete(str(args[Field.host]))
+        if name == Tool.host_list:
+            protocol = self.proto(args) if args.get(Field.protocol) else None
+            tag = str(args[Field.tag]) if args.get(Field.tag) else None
+            return {Field.servers: self.manager.store.list(protocol=protocol, tag=tag)}
+        if name == Tool.session_open:
+            return self.manager.conn(str(args[Field.host]))
+        if name == Tool.session_send:
             mode = ExecMode(str(args.get(Field.mode, ExecMode.host.value)))
             inp = args.get(Field.input)
             if inp is None:
                 raise KeyError(Msg.missing)
             return self.manager.send(str(args[Field.session_id]), str(inp), mode, args)
-        if name == Tool.send_many:
+        if name == Tool.session_send_many:
             return BatchExec.run(self.manager, args[Field.items])
-        if name == Tool.output or name == Tool.winrm_output:
+        if name == Tool.session_read:
             return self.manager.output(
                 str(args[Field.session_id]),
                 args.get(Field.command_id),
                 int(args.get(Field.cursor, 0)),
                 int(args.get(Field.limit, Default.read)),
+                Flags.on(args.get(Field.raw_output), False),
             )
-        if name == Tool.status:
-            return self.manager.status(str(args[Field.session_id]), args.get(Field.command_id))
-        if name in (Tool.upload, Tool.winrm_upload):
-            return self.manager.transfer(
+        if name == Tool.session_info:
+            sid = args.get(Field.session_id)
+            if sid:
+                return self.manager.status(str(sid), args.get(Field.command_id))
+            host = args.get(Field.host)
+            return {Field.sessions: self.manager.list(str(host) if host else None)}
+        if name == Tool.session_close:
+            sid = args.get(Field.session_id)
+            host = args.get(Field.host)
+            if not sid and not host:
+                raise ValueError(f"{Msg.missing}: {Field.session_id} or {Field.host}")
+            return {Field.sessions: self.manager.close(str(host) if host else None, str(sid) if sid else None)}
+        if name == Tool.exec:
+            mode = ExecMode(str(args.get(Field.mode, ExecMode.host.value)))
+            command = str(args[Field.command])
+            host = args.get(Field.host)
+            if host:
+                info = self.manager.store.get(str(host))
+                return self.manager.once_info(info, command, mode, args)
+            if not args.get(Field.ip) or not args.get(Field.username):
+                raise ValueError(f"{Msg.missing}: {Field.host} or ({Field.ip}, {Field.username})")
+            protocol = self.proto(args, Protocol.ssh.value)
+            ssl = Flags.on(args.get(Field.ssl), False)
+            port_raw = args.get(Field.port)
+            port = int(port_raw) if port_raw is not None else self.default_port(protocol, ssl)
+            return self.manager.once(
                 str(args[Field.ip]),
+                port,
+                str(args[Field.username]),
+                str(args.get(Field.password, "")),
+                command,
+                mode,
+                args,
+            )
+        if name == Tool.file_upload:
+            return self.manager.transfer(
+                str(args[Field.host]),
                 str(args[Field.local_path]),
                 str(args[Field.remote_path]),
                 True,
                 args.get(Field.session_id),
                 args,
             )
-        if name in (Tool.download, Tool.winrm_download):
+        if name == Tool.file_download:
             return self.manager.transfer(
-                str(args[Field.ip]),
+                str(args[Field.host]),
                 str(args[Field.local_path]),
                 str(args[Field.remote_path]),
                 False,
                 args.get(Field.session_id),
                 args,
             )
-        if name == Tool.servers:
-            return {Field.servers: self.manager.store.list()}
         raise KeyError(Msg.tool_not_found)

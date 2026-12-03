@@ -5,16 +5,14 @@ import shlex
 import threading
 import time
 import uuid
-import posixpath
+import weakref
 from pathlib import Path
 
-import paramiko
-from netmiko import ConnectHandler
-from netmiko.base_connection import BaseConnection
-
-from .constants import Auth, CommandStatus, Default, ExecMode, Field, Limits, Msg, NetmikoKey, NetmikoValue, Origin, Osc, Prompt, Protocol, Regex, ServiceEntry, ServiceFile, ServiceName, SessionStatus, Shell, ShellCmd, Text, WinrmDefault
+from .constants import Auth, CommandStatus, Default, ExecMode, Field, Limits, Msg, Origin, Osc, Prompt, Protocol, Regex, ServiceEntry, ServiceFile, ServiceName, SessionStatus, Shell, Signal, Text, WinrmDefault
+from .drivers.ssh import AsyncSshDriver
+from .governance import GovernanceConfig, OutputRingBuffer, OutputSanitizer, SignalResolver
 from .log import LogFactory
-from .models import CommandInfo, OutputChunk, ServerInfo, SessionView
+from .models import CommandInfo, HostKey, ServerInfo, SessionView
 from .service_host import ServiceHost, ServiceSpec
 from .winrm import Flags, WinrmOnce, WinrmSession, WinrmTransfer
 
@@ -57,83 +55,12 @@ class LocalPath:
         return (Path.cwd() / path).resolve()
 
 
-class NetmikoTransport:
-    def __init__(self, info: ServerInfo):
-        self.info = info
-        self.conn: BaseConnection | None = None
-
-    def params(self) -> dict:
-        return {
-            NetmikoKey.device_type: NetmikoValue.terminal,
-            NetmikoKey.host: self.info.ip,
-            NetmikoKey.port: self.info.port,
-            NetmikoKey.username: self.info.username,
-            NetmikoKey.password: self.info.password,
-            NetmikoKey.conn_timeout: Limits.connect_timeout,
-            NetmikoKey.auth_timeout: Limits.connect_timeout,
-            NetmikoKey.banner_timeout: Limits.connect_timeout,
-            NetmikoKey.blocking_timeout: Limits.blocking_timeout,
-            NetmikoKey.timeout: Limits.session_timeout,
-            NetmikoKey.session_timeout: Limits.session_timeout,
-            NetmikoKey.keepalive: Limits.keepalive,
-            NetmikoKey.allow_agent: False,
-            NetmikoKey.use_keys: False,
-            NetmikoKey.fast_cli: False,
-            NetmikoKey.encoding: Text.encoding,
-            NetmikoKey.default_enter: Shell.enter,
-        }
-
-    def conn_open(self) -> None:
-        self.conn = ConnectHandler(**self.params())
-
-    def alive(self) -> bool:
-        if not self.conn:
-            return False
-        remote = getattr(self.conn, "remote_conn", None)
-        transport = getattr(remote, "transport", None)
-        if not remote or getattr(remote, "closed", False):
-            return False
-        return bool(transport and transport.is_active())
-
-    def close(self) -> None:
-        if self.conn:
-            self.conn.disconnect()
-            self.conn = None
-
-    def write(self, text: str) -> None:
-        if not self.conn:
-            raise RuntimeError(Msg.disconnected)
-        self.conn.write_channel(text)
-
-    def read(self) -> str:
-        if not self.conn:
-            return Text.empty
-        return self.conn.read_channel()
-
-    def ssh(self) -> paramiko.SSHClient:
-        if not self.conn:
-            raise RuntimeError(Msg.disconnected)
-        client = getattr(self.conn, "remote_conn_pre", None)
-        if not client:
-            raise RuntimeError(Msg.disconnected)
-        return client
-
-    def sftp(self) -> paramiko.SFTPClient:
-        return self.ssh().open_sftp()
-
-    def exec(self, command: str):
-        return self.ssh().exec_command(command, timeout=Limits.transfer_timeout)
-
-
 class Screen:
-    osc = re.compile(Osc.noise)
     end = re.compile(Osc.end)
-    csi = re.compile(Regex.ansi)
 
     @classmethod
     def plain(cls, text: str) -> str:
-        text = cls.osc.sub("", text)
-        return cls.csi.sub("", text)
+        return OutputSanitizer.clean(text)
 
     @classmethod
     def code(cls, kind: str, status: str | None) -> int:
@@ -143,7 +70,7 @@ class Screen:
 
 
 class SshSession:
-    def __init__(self, info: ServerInfo, origin: Origin):
+    def __init__(self, info: ServerInfo, origin: Origin, max_output_bytes: int | None = None):
         self.id = uuid.uuid4().hex
         self.info = info
         self.origin = origin
@@ -152,23 +79,26 @@ class SshSession:
         self.started_at = time.time()
         self.last_seen_at = self.started_at
         self.lock = threading.RLock()
-        self.net: NetmikoTransport | None = None
+        self.net: AsyncSshDriver | None = None
         self.reader: threading.Thread | None = None
         self.stop = threading.Event()
-        self.seq = 0
+        self.buf = OutputRingBuffer(max_bytes=max_output_bytes)
         self.tail = ""
         self.prompt = ""
-        self.chunks: list[OutputChunk] = []
         self.commands: dict[str, CommandInfo] = {}
         self.raw = ""
         self.mark_end = 0
         self.log = LogFactory.get()
 
+    @property
+    def seq(self) -> int:
+        return self.buf.seq
+
     def conn(self) -> dict:
         try:
             self.log.info("ssh connect start ip=%s port=%s user=%s session=%s", self.info.ip, self.info.port, self.info.username, self.id)
-            self.net = NetmikoTransport(self.info)
-            self.net.conn_open()
+            self.net = AsyncSshDriver(self.info)
+            self.net.open()
             self.prep()
             self.status = SessionStatus.connected
             self.reader = threading.Thread(target=self.watch, daemon=True)
@@ -209,6 +139,8 @@ class SshSession:
             started_at=self.started_at,
             last_seen_at=self.last_seen_at,
             protocol=self.info.protocol,
+            name=self.info.name,
+            tag=self.info.tag,
         )
 
     def probe(self) -> bool:
@@ -231,11 +163,11 @@ class SshSession:
                 cmd.reason = reason
                 cmd.ended_at = time.time()
 
-    def close(self) -> dict:
+    def close(self, reason: str = "") -> dict:
         with self.lock:
             self.log.info("ssh close session=%s ip=%s", self.id, self.info.ip)
             self.stop.set()
-            self.mark(SessionStatus.closed, "")
+            self.mark(SessionStatus.closed, reason)
             try:
                 if self.net:
                     self.net.close()
@@ -264,12 +196,7 @@ class SshSession:
 
     def add(self, text: str) -> int:
         with self.lock:
-            start = self.seq
-            self.seq += len(text)
-            self.chunks.append(OutputChunk(seq=self.seq, text=text, start=start))
-            if len(self.chunks) > Limits.chunks:
-                self.chunks = self.chunks[-Limits.chunks:]
-            return self.seq
+            return self.buf.add(text)
 
     def feed_mark(self, text: str) -> int | None:
         before = len(self.raw)
@@ -298,9 +225,32 @@ class SshSession:
                 if code is not None:
                     cmd.exit_code = code
 
+    def signal(self, sig: str) -> dict:
+        if not self.probe():
+            raise RuntimeError(Msg.disconnected)
+        seq = SignalResolver.resolve(sig)
+        if seq is None:
+            raise ValueError(f"{Msg.bad_signal}: {sig}")
+        with self.lock:
+            if not self.net:
+                raise RuntimeError(Msg.disconnected)
+            net = self.net
+        self.write(net, seq)
+        self.last_seen_at = time.time()
+        return {
+            Field.session_id: self.id,
+            Field.signal: sig,
+            Field.status: CommandStatus.done.value,
+            Field.reason: Msg.signal_sent,
+            Field.ok: True,
+        }
+
     def send(self, command: str, mode: ExecMode, opts: dict) -> dict:
         if not self.probe():
             raise RuntimeError(Msg.disconnected)
+        sig = opts.get(Field.signal) if isinstance(opts, dict) else None
+        if mode == ExecMode.signal or sig:
+            return self.signal(str(sig or command))
         target = self.target(command, mode, opts)
         cmd = CommandInfo(command_id=uuid.uuid4().hex, command=command, sent=target, start_seq=self.seq)
         payload = self.line(target, mode)
@@ -320,6 +270,7 @@ class SshSession:
                 cmd.ended_at = time.time()
                 cmd.reason = str(exc)
             raise
+        self.last_seen_at = time.time()
         if mode == ExecMode.raw:
             with self.lock:
                 cmd.status = CommandStatus.done
@@ -336,7 +287,7 @@ class SshSession:
                 return cmd
         return None
 
-    def write(self, net: NetmikoTransport, payload: str) -> None:
+    def write(self, net: AsyncSshDriver, payload: str) -> None:
         net.write(payload)
 
     def target(self, command: str, mode: ExecMode, opts: dict) -> str:
@@ -361,6 +312,8 @@ class SshSession:
 
     def line(self, command: str, mode: ExecMode) -> str:
         if mode == ExecMode.raw:
+            if command in Signal.raw_values:
+                return command
             return f"{command}{Shell.enter}"
         return f"{command.rstrip()}{Shell.enter}"
 
@@ -382,34 +335,26 @@ class SshSession:
             return Text.empty
         return match.group(0)
 
-    def output(self, command_id: str | None, cursor: int, limit: int) -> dict:
+    def output(self, command_id: str | None, cursor: int, limit: int, raw_output: bool = False) -> dict:
         with self.lock:
-            start = cursor
+            start_seq = 0
             cmd = None
             if command_id:
                 if command_id not in self.commands:
                     raise KeyError(Msg.unknown_command)
                 cmd = self.commands[command_id]
-                start = max(start, cmd.start_seq)
-            text = ""
-            next_cursor = start
-            for chunk in self.chunks:
-                if chunk.seq <= start:
-                    continue
-                if len(text) >= limit:
-                    break
-                pos = max(start, chunk.start)
-                off = pos - chunk.start
-                room = limit - len(text)
-                part = chunk.text[off:off + room]
-                text += part
-                next_cursor = pos + len(part)
+                start_seq = cmd.start_seq
+            text, next_cursor, truncated, buf_start = self.buf.read(cursor, limit, start_seq)
+            self.last_seen_at = time.time()
+            rendered = text if raw_output else self.clean(text, cmd)
             return {
                 Field.session_id: self.id,
                 Field.command_id: command_id,
-                Field.output: self.clean(text, cmd),
+                Field.output: rendered,
                 Field.cursor: cursor,
                 Field.next_cursor: next_cursor,
+                Field.truncated: truncated,
+                Field.buffer_start_cursor: buf_start,
                 Field.status: self.status.value,
             }
 
@@ -444,58 +389,19 @@ class SshSession:
                 raise KeyError(Msg.unknown_command)
             return self.commands[command_id].data() | {Field.session_id: self.id}
 
-    def sftp(self) -> paramiko.SFTPClient:
-        if not self.probe() or not self.net:
-            raise RuntimeError(Msg.disconnected)
-        sftp = self.net.sftp()
-        channel = sftp.get_channel()
-        channel.settimeout(Limits.transfer_timeout)
-        return sftp
-
-    def no_timeout(self, *items) -> None:
-        for item in items:
-            if hasattr(item, "settimeout"):
-                item.settimeout(Limits.transfer_timeout)
-
-    def sftp_download(self, sftp: paramiko.SFTPClient, remote_path: str, local_path: str) -> int:
-        path = Path(local_path)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        sftp.get(
-            remote_path,
-            str(path),
-            prefetch=True,
-            max_concurrent_prefetch_requests=Limits.sftp_prefetch,
-        )
-        return path.stat().st_size
-
-    def run(self, command: str, data: bytes | None = None) -> bytes:
-        if not self.probe() or not self.net:
-            raise RuntimeError(Msg.disconnected)
-        self.log.info("ssh shell transfer command session=%s ip=%s command=%s", self.id, self.info.ip, command)
-        stdin, stdout, stderr = self.net.exec(command)
-        self.no_timeout(getattr(stdin, "channel", None), getattr(stdout, "channel", None), getattr(stderr, "channel", None))
-        if data is not None:
-            stdin.write(data)
-            stdin.channel.shutdown_write()
-        err = stderr.read().decode(Text.encoding, errors="replace")
-        out = stdout.read()
-        code = stdout.channel.recv_exit_status()
-        if code:
-            raise RuntimeError(err.strip() or f"{Msg.remote_failed}: {code}")
-        return out
-
     def once(self, command: str, mode: ExecMode, opts: dict) -> dict:
         if not self.probe() or not self.net:
             raise RuntimeError(Msg.disconnected)
         target = self.target(command, mode, opts)
         self.log.info("ssh once command session=%s ip=%s mode=%s", self.id, self.info.ip, mode.value)
-        stdin, stdout, stderr = self.net.exec(target)
-        self.no_timeout(getattr(stdin, "channel", None), getattr(stdout, "channel", None), getattr(stderr, "channel", None))
-        out = stdout.read().decode(Text.encoding, errors="replace")
-        err = stderr.read().decode(Text.encoding, errors="replace")
-        code = stdout.channel.recv_exit_status()
+        out, err, code = self.net.exec(target, timeout=Limits.transfer_timeout)
+        raw = Flags.on(opts.get(Field.raw_output), False)
+        if not raw:
+            out = OutputSanitizer.clean(out)
+            err = OutputSanitizer.clean(err)
         return {
             Field.ip: self.info.ip,
+            Field.name: self.info.name,
             Field.port: self.info.port,
             Field.username: self.info.username,
             Field.command: command,
@@ -507,77 +413,71 @@ class SshSession:
             Field.ok: code == 0,
         }
 
-    def run_file(self, command: str, local_path: str) -> int:
-        if not self.probe() or not self.net:
-            raise RuntimeError(Msg.disconnected)
-        self.log.info("ssh shell transfer file session=%s ip=%s command=%s local=%s", self.id, self.info.ip, command, local_path)
-        stdin, stdout, stderr = self.net.exec(command)
-        self.no_timeout(getattr(stdin, "channel", None), getattr(stdout, "channel", None), getattr(stderr, "channel", None))
-        size = 0
-        with Path(local_path).open("rb") as file:
-            while True:
-                chunk = file.read(Limits.file_chunk)
-                if not chunk:
-                    break
-                stdin.write(chunk)
-                size += len(chunk)
-        stdin.channel.shutdown_write()
-        err = stderr.read().decode(Text.encoding, errors="replace")
-        stdout.read()
-        code = stdout.channel.recv_exit_status()
-        if code:
-            raise RuntimeError(err.strip() or f"{Msg.remote_failed}: {code}")
-        return size
-
-    def shell_upload(self, local_path: str, remote_path: str) -> int:
-        parent = posixpath.dirname(remote_path)
-        parts = []
-        if parent:
-            parts.append(f"{ShellCmd.mkdir} {shlex.quote(parent)}")
-        parts.append(f"{ShellCmd.cat} > {shlex.quote(remote_path)}")
-        return self.run_file(ShellCmd.and_op.join(parts), local_path)
-
-    def shell_download(self, remote_path: str, local_path: str) -> int:
-        path = Path(local_path)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        command = f"{ShellCmd.cat} {shlex.quote(remote_path)}"
-        if not self.probe() or not self.net:
-            raise RuntimeError(Msg.disconnected)
-        self.log.info("ssh shell download stream session=%s ip=%s command=%s local=%s", self.id, self.info.ip, command, local_path)
-        stdin, stdout, stderr = self.net.exec(command)
-        self.no_timeout(getattr(stdin, "channel", None), getattr(stdout, "channel", None), getattr(stderr, "channel", None))
-        stdin.close()
-        size = 0
-        with path.open("wb") as file:
-            while True:
-                chunk = stdout.read(Limits.file_chunk)
-                if not chunk:
-                    break
-                file.write(chunk)
-                size += len(chunk)
-        err = stderr.read().decode(Text.encoding, errors="replace")
-        code = stdout.channel.recv_exit_status()
-        if code:
-            raise RuntimeError(err.strip() or f"{Msg.remote_failed}: {code}")
-        return size
-
 
 class SessionManager:
-    def __init__(self, store):
+    def __init__(self, store, idle_ttl: float | None = None):
         self.store = store
         self.lock = threading.RLock()
         self.sessions: dict[str, SshSession] = {}
+        self.idle_ttl = idle_ttl
+        self._stop_reaper = threading.Event()
         self.transfers = ServiceHost(ServiceSpec(
             ServiceName.transfer, Path(__file__).with_name(ServiceFile.transfer), ServiceEntry.transfer,
         ))
+        self._start_reaper()
+
+    def _start_reaper(self) -> None:
+        ref = weakref.ref(self)
+        stop = self._stop_reaper
+
+        def sweep() -> None:
+            while not stop.wait(Limits.reap_interval):
+                mgr = ref()
+                if mgr is None:
+                    break
+                try:
+                    mgr.reap_idle()
+                except Exception:
+                    pass
+
+        threading.Thread(target=sweep, name="remctl-idle-reaper", daemon=True).start()
+
+    def shutdown(self) -> None:
+        self._stop_reaper.set()
+
+    def reap_idle(self, now: float | None = None) -> list[str]:
+        ttl = self.idle_ttl if self.idle_ttl is not None else GovernanceConfig.idle_ttl()
+        if ttl <= 0:
+            return []
+        current = time.time() if now is None else now
+        expired = []
+        with self.lock:
+            for session in self.sessions.values():
+                if session.status == SessionStatus.connected and (current - session.last_seen_at) >= ttl:
+                    expired.append(session)
+        reaped = []
+        for session in expired:
+            session.close(reason=Msg.idle_expired)
+            reaped.append(session.id)
+        return reaped
 
     def reg(self, ip: str, port: int, username: str, password: str,
-            protocol: str = Protocol.ssh.value, ssl: bool = False, auth: str = Auth.ntlm) -> dict:
-        return self.store.reg(ip, port, username, password, protocol, ssl, auth)
+            protocol: str = Protocol.ssh.value, ssl: bool = False, auth: str = Auth.ntlm,
+            key_path: str = "", use_agent: bool = False, tag: str = "") -> dict:
+        return self.store.reg(ip, port, username, password, protocol, ssl, auth, key_path, use_agent, tag)
 
     def upd(self, old_ip: str, ip: str, port: int, username: str, password: str,
-            protocol: str | None = None, ssl: bool | None = None, auth: str | None = None) -> dict:
-        return self.store.upd(old_ip, ip, port, username, password, protocol, ssl, auth)
+            protocol: str | None = None, ssl: bool | None = None, auth: str | None = None,
+            key_path: str | None = None, use_agent: bool | None = None, tag: str | None = None) -> dict:
+        return self.store.upd(old_ip, ip, port, username, password, protocol, ssl, auth, key_path, use_agent, tag)
+
+    def upsert(self, ip: str, port: int, username: str, password: str = "",
+               protocol: str = Protocol.ssh.value, ssl: bool = False, auth: str = Auth.ntlm,
+               key_path: str = "", use_agent: bool = False, tag: str = "",
+               rename_from: str | None = None) -> dict:
+        return self.store.upsert(
+            ip, port, username, password, protocol, ssl, auth, key_path, use_agent, tag, rename_from,
+        )
 
     def delete(self, ip: str) -> dict:
         closed = self.close(ip)
@@ -591,27 +491,51 @@ class SessionManager:
     def temp(self, ip: str, port: int, username: str, password: str) -> dict:
         return self.open(ServerInfo(ip=ip, port=port, username=username, password=password), Origin.temporary)
 
+    def once_info(self, info: ServerInfo, command: str, mode: ExecMode, opts: dict) -> dict:
+        if info.protocol == Protocol.winrm.value:
+            return WinrmOnce.run(info, command, opts)
+        session = SshSession(info, Origin.temporary)
+        driver = AsyncSshDriver(info)
+        driver.open_conn()
+        session.net = driver
+        session.status = SessionStatus.connected
+        try:
+            target = session.target(command, mode, opts)
+            out, err, code = driver.exec(target, timeout=Limits.transfer_timeout)
+            raw = Flags.on(opts.get(Field.raw_output), False)
+            if not raw:
+                out = OutputSanitizer.clean(out)
+                err = OutputSanitizer.clean(err)
+            return {
+                Field.ip: info.ip,
+                Field.name: info.name,
+                Field.port: info.port,
+                Field.username: info.username,
+                Field.command: command,
+                Field.mode: mode.value,
+                Field.output: out,
+                Field.stderr: err,
+                Field.exit_code: code,
+                Field.status: CommandStatus.done.value,
+                Field.ok: code == 0,
+            }
+        finally:
+            driver.close()
+
     def once(self, ip: str, port: int, username: str, password: str, command: str, mode: ExecMode, opts: dict) -> dict:
         protocol = str(opts.get(Field.protocol, Protocol.ssh.value))
-        if protocol == Protocol.winrm.value:
-            info = ServerInfo(
-                ip=ip,
-                port=port,
-                username=username,
-                password=password,
-                protocol=protocol,
-                ssl=Flags.on(opts.get(Field.ssl), port == WinrmDefault.https),
-                auth=str(opts.get(Field.auth, Auth.ntlm)),
-            )
-            return WinrmOnce.run(info, command, opts)
-        session = SshSession(ServerInfo(ip=ip, port=port, username=username, password=password), Origin.temporary)
-        data = session.conn()
-        try:
-            if session.status != SessionStatus.connected:
-                raise RuntimeError(data.get(Field.reason, Msg.disconnected))
-            return session.once(command, mode, opts)
-        finally:
-            session.close()
+        info = ServerInfo(
+            ip=ip,
+            port=port,
+            username=username,
+            password=password,
+            protocol=protocol,
+            ssl=Flags.on(opts.get(Field.ssl), port == WinrmDefault.https),
+            auth=str(opts.get(Field.auth, Auth.ntlm)),
+            key_path=str(opts.get(Field.key_path, "")),
+            use_agent=Flags.on(opts.get(Field.use_agent), False),
+        )
+        return self.once_info(info, command, mode, opts)
 
     def open(self, info: ServerInfo, origin: Origin) -> dict:
         if info.protocol == Protocol.winrm.value:
@@ -623,19 +547,28 @@ class SessionManager:
             self.sessions[session.id] = session
         return data
 
-    def list(self, ip: str) -> list[dict]:
+    def list(self, ip: str | None = None) -> list[dict]:
+        self.reap_idle()
         with self.lock:
-            return [item.view().data() for item in self.sessions.values() if item.info.ip == ip]
+            if ip is None or ip == "":
+                return [item.view().data() for item in self.sessions.values()]
+            return [item.view().data() for item in self.sessions.values() if HostKey.matches(item.info, ip)]
 
-    def close(self, ip: str, session_id: str | None = None) -> list[dict]:
+    def close(self, ip: str | None = None, session_id: str | None = None) -> list[dict]:
+        self.reap_idle()
         with self.lock:
-            items = [
-                item for sid, item in self.sessions.items()
-                if item.info.ip == ip and (session_id is None or sid == session_id)
-            ]
+            if session_id is not None and not ip:
+                target = self.sessions.get(session_id)
+                items = [target] if target is not None else []
+            else:
+                items = [
+                    item for sid, item in self.sessions.items()
+                    if (ip is None or HostKey.matches(item.info, ip)) and (session_id is None or sid == session_id)
+                ]
         return [item.close() for item in items]
 
     def get(self, session_id: str) -> SshSession:
+        self.reap_idle()
         with self.lock:
             if session_id not in self.sessions:
                 raise KeyError(Msg.unknown_session)
@@ -644,8 +577,8 @@ class SessionManager:
     def send(self, session_id: str, command: str, mode: ExecMode, opts: dict) -> dict:
         return self.get(session_id).send(command, mode, opts)
 
-    def output(self, session_id: str, command_id: str | None, cursor: int, limit: int) -> dict:
-        return self.get(session_id).output(command_id, cursor, limit)
+    def output(self, session_id: str, command_id: str | None, cursor: int, limit: int, raw_output: bool = False) -> dict:
+        return self.get(session_id).output(command_id, cursor, limit, raw_output=raw_output)
 
     def status(self, session_id: str, command_id: str | None) -> dict:
         session = self.get(session_id)
@@ -655,11 +588,12 @@ class SessionManager:
         return data
 
     def pick(self, ip: str, session_id: str | None) -> SshSession | None:
+        self.reap_idle()
         if session_id:
             return self.get(session_id)
         with self.lock:
             for session in self.sessions.values():
-                if session.info.ip == ip and session.probe():
+                if HostKey.matches(session.info, ip) and session.probe():
                     return session
         return None
 
@@ -670,7 +604,7 @@ class SessionManager:
         if info is None and self.store.has(ip):
             info = self.store.get(ip)
         if info is not None and info.protocol == Protocol.winrm.value:
-            if session and session.info.ip != ip:
+            if session and not HostKey.matches(session.info, ip):
                 raise ValueError(Msg.session_mismatch)
             if session and not session.probe():
                 raise RuntimeError(Msg.disconnected)
@@ -681,13 +615,14 @@ class SessionManager:
             data = WinrmTransfer(info, link).run(local, remote_path, upload)
             data.update({
                 Field.ip: info.ip,
+                Field.name: info.name,
                 Field.session_id: session.id if session else None,
                 Field.local_path: local,
                 Field.remote_path: remote_path,
             })
             return data
         if session:
-            if session.info.ip != ip:
+            if not HostKey.matches(session.info, ip):
                 raise ValueError(Msg.session_mismatch)
             if not session.probe():
                 raise RuntimeError(Msg.disconnected)

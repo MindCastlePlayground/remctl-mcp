@@ -4,13 +4,13 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from ssh_sftp_mcp.constants import CommandStatus, ExecMode, Field, Origin, Protocol, Tool
-from ssh_sftp_mcp.models import CommandInfo, ServerInfo
-from ssh_sftp_mcp.session import SessionManager, SshSession
-from ssh_sftp_mcp.store import ServerStore
-from ssh_sftp_mcp.tool_service import ToolApi
-from ssh_sftp_mcp.tools import ToolCatalog
-from ssh_sftp_mcp.winrm import WinrmSession, WinrmTransfer
+from remctl_mcp.constants import CommandStatus, ExecMode, Field, Origin, Protocol, Tool
+from remctl_mcp.models import CommandInfo, ServerInfo
+from remctl_mcp.session import SessionManager, SshSession
+from remctl_mcp.store import ServerStore
+from remctl_mcp.tool_service import ToolApi
+from remctl_mcp.tools import ToolCatalog
+from remctl_mcp.winrm import WinrmSession, WinrmTransfer
 
 
 class MemLink:
@@ -99,7 +99,7 @@ class OscTest(unittest.TestCase):
 class WinrmBehavior(unittest.TestCase):
     def test_catalog_lists_winrm_tools(self):
         names = {item["name"] for item in ToolCatalog.list()}
-        for name in (Tool.winrm_register, Tool.winrm_connect, Tool.winrm_send, Tool.winrm_once, Tool.winrm_upload, Tool.winrm_download):
+        for name in (Tool.host_upsert, Tool.session_open, Tool.session_send, Tool.exec, Tool.file_upload, Tool.file_download):
             self.assertIn(name, names)
 
     def test_register_roundtrip_keeps_winrm(self):
@@ -160,10 +160,11 @@ class WinrmBehavior(unittest.TestCase):
                 seen.update(ip=ip, port=port, command=command, opts=opts)
                 return {Field.ok: True, Field.output: "once"}
 
-        data = ToolApi(Manager()).route(Tool.winrm_once, {
+        data = ToolApi(Manager()).route(Tool.exec, {
             Field.ip: "10.0.0.8",
             Field.username: "Administrator",
             Field.password: "secret",
+            Field.protocol: Protocol.winrm.value,
             Field.command: "whoami",
         })
         self.assertEqual(data[Field.output], "once")

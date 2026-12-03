@@ -1,7 +1,29 @@
 from dataclasses import dataclass, field
 from time import time
 
-from .constants import Auth, CommandStatus, Field, Origin, Protocol, SessionStatus
+from .constants import Auth, CommandStatus, Field, HostSep, Origin, Protocol, SessionStatus
+
+
+class HostKey:
+    @staticmethod
+    def split(raw_ip: str, tag: str = "") -> tuple[str, str, str]:
+        raw = str(raw_ip).strip()
+        explicit = (tag or "").strip()
+        if HostSep.tag in raw:
+            ip_part, inline_tag = raw.split(HostSep.tag, 1)
+            ip_part = ip_part.strip()
+            final_tag = explicit or inline_tag.strip()
+        else:
+            ip_part = raw
+            final_tag = explicit
+        name = f"{ip_part}{HostSep.tag}{final_tag}" if final_tag else ip_part
+        return name, ip_part, final_tag
+
+    @staticmethod
+    def matches(info: "ServerInfo", key: str) -> bool:
+        if info.name == key:
+            return True
+        return HostSep.tag not in key and info.ip == key
 
 
 @dataclass
@@ -13,10 +35,23 @@ class ServerInfo:
     protocol: str = Protocol.ssh.value
     ssl: bool = False
     auth: str = Auth.ntlm
+    key_path: str = ""
+    use_agent: bool = False
+    tag: str = ""
+    name: str = ""
+
+    def __post_init__(self) -> None:
+        canonical, clean_ip, clean_tag = HostKey.split(self.ip, self.tag)
+        self.ip = clean_ip
+        self.tag = clean_tag
+        if not self.name:
+            self.name = canonical
 
     def data(self) -> dict:
-        return {
+        row = {
+            Field.name: self.name,
             Field.ip: self.ip,
+            Field.tag: self.tag,
             Field.port: self.port,
             Field.username: self.username,
             Field.password: self.password,
@@ -24,10 +59,17 @@ class ServerInfo:
             Field.ssl: self.ssl,
             Field.auth: self.auth,
         }
+        if self.key_path:
+            row[Field.key_path] = self.key_path
+        if self.use_agent:
+            row[Field.use_agent] = self.use_agent
+        return row
 
     def public(self) -> dict:
-        return {
+        row = {
+            Field.name: self.name,
             Field.ip: self.ip,
+            Field.tag: self.tag,
             Field.port: self.port,
             Field.username: self.username,
             Field.registered: True,
@@ -35,17 +77,31 @@ class ServerInfo:
             Field.ssl: self.ssl,
             Field.auth: self.auth,
         }
+        if self.key_path:
+            row[Field.key_path] = self.key_path
+        if self.use_agent:
+            row[Field.use_agent] = self.use_agent
+        return row
 
     @classmethod
-    def from_data(cls, data: dict) -> "ServerInfo":
+    def from_data(cls, data: dict, key: str | None = None) -> "ServerInfo":
+        raw_ip = str(data[Field.ip])
+        tag = str(data.get(Field.tag, ""))
+        name = str(data.get(Field.name, ""))
+        if not tag and not name and key and HostSep.tag in key:
+            name, _, tag = HostKey.split(key)
         return cls(
-            ip=str(data[Field.ip]),
+            ip=raw_ip,
             port=int(data[Field.port]),
             username=str(data[Field.username]),
-            password=str(data[Field.password]),
+            password=str(data.get(Field.password, "")),
             protocol=str(data.get(Field.protocol, Protocol.ssh.value)),
             ssl=bool(data.get(Field.ssl, False)),
             auth=str(data.get(Field.auth, Auth.ntlm)),
+            key_path=str(data.get(Field.key_path, "")),
+            use_agent=bool(data.get(Field.use_agent, False)),
+            tag=tag,
+            name=name,
         )
 
 
@@ -102,11 +158,19 @@ class SessionView:
     started_at: float
     last_seen_at: float
     protocol: str = Protocol.ssh.value
+    name: str = ""
+    tag: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.name:
+            self.name = f"{self.ip}{HostSep.tag}{self.tag}" if self.tag else self.ip
 
     def data(self) -> dict:
         return {
             Field.session_id: self.session_id,
+            Field.name: self.name,
             Field.ip: self.ip,
+            Field.tag: self.tag,
             Field.port: self.port,
             Field.username: self.username,
             Field.origin: self.origin.value,

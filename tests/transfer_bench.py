@@ -224,7 +224,7 @@ class Benchmark:
         environment[Env.service_start] = "0"; environment.setdefault(Env.service_host, Bench.service_default_host)
         environment.setdefault(Env.service_port, Bench.service_default_port)
         executable = environment.get(Env.python, sys.executable)
-        process = subprocess.Popen([executable, "-m", "ssh_sftp_mcp"], cwd=str(Path(__file__).resolve().parents[1]), env=environment,
+        process = subprocess.Popen([executable, "-m", "remctl_mcp"], cwd=str(Path(__file__).resolve().parents[1]), env=environment,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
         self.client = Protocol(process, self.local / "mcp-client.stderr.log")
         self.client.call(Name.initialize, {Key.protocol_version: "2025-06-18", "capabilities": {}, "clientInfo": {"name": "transfer-bench", "version": "1"}})

@@ -11,10 +11,10 @@ import paramiko
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from ssh_sftp_mcp.constants import CommandStatus, ExecMode, Field, JsonKey, Tool
-from ssh_sftp_mcp.session import SessionManager
-from ssh_sftp_mcp.store import ServerStore
-from ssh_sftp_mcp.tools import ToolService
+from remctl_mcp.constants import CommandStatus, ExecMode, Field, JsonKey, Tool
+from remctl_mcp.session import SessionManager
+from remctl_mcp.store import ServerStore
+from remctl_mcp.tools import ToolService
 
 
 class EnvTest:

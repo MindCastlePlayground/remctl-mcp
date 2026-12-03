@@ -1,16 +1,17 @@
 from enum import Enum
+import os
 
 
 class Meta:
-    name = "ssh-sftp-mcp"
-    version = "0.2.0"
+    name = "remctl"
+    version = "0.3.0"
     protocol = "2025-06-18"
 
 
 class Store:
-    dir = ".ssh_sftp_mcp"
+    dir = ".remctl_mcp"
     servers = "servers.json"
-    log = "ssh_sftp_mcp.log"
+    log = "remctl_mcp.log"
 
 
 class ServiceKey:
@@ -40,12 +41,34 @@ class ServiceError:
 
 
 class Env:
-    home = "SSH_SFTP_MCP_HOME"
-    service_host = "SSH_SFTP_MCP_SERVICE_HOST"
-    service_port = "SSH_SFTP_MCP_SERVICE_PORT"
-    service_start = "SSH_SFTP_MCP_SERVICE_START"
-    python = "SSH_SFTP_MCP_PYTHON"
+    home = "REMCTL_MCP_HOME"
+    service_host = "REMCTL_MCP_SERVICE_HOST"
+    service_port = "REMCTL_MCP_SERVICE_PORT"
+    service_start = "REMCTL_MCP_SERVICE_START"
+    python = "REMCTL_MCP_PYTHON"
+    log_level = "REMCTL_MCP_LOG_LEVEL"
+    idle_ttl = "REMCTL_MCP_SESSION_IDLE_TTL"
+    max_output = "REMCTL_MCP_MAX_OUTPUT_BYTES"
+    daemon = "REMCTL_MCP_DAEMON"
     pythonpath = "PYTHONPATH"
+
+    legacy_home = "SSH_SFTP_MCP_HOME"
+    legacy_service_host = "SSH_SFTP_MCP_SERVICE_HOST"
+    legacy_service_port = "SSH_SFTP_MCP_SERVICE_PORT"
+    legacy_service_start = "SSH_SFTP_MCP_SERVICE_START"
+    legacy_python = "SSH_SFTP_MCP_PYTHON"
+    legacy_log_level = "SSH_SFTP_MCP_LOG_LEVEL"
+
+    @staticmethod
+    def get(key: str, legacy: str | None = None, default: str | None = None) -> str | None:
+        val = os.environ.get(key)
+        if val is not None:
+            return val
+        if legacy is not None:
+            val = os.environ.get(legacy)
+            if val is not None:
+                return val
+        return default
 
 
 class Arg:
@@ -53,7 +76,7 @@ class Arg:
 
 
 class ModuleName:
-    package = "ssh_sftp_mcp"
+    package = "remctl_mcp"
 
 
 class ServiceDefault:
@@ -114,30 +137,6 @@ class WinrmShell:
     values = (powershell, cmd)
 
 
-class NetmikoKey:
-    device_type = "device_type"
-    host = "host"
-    port = "port"
-    username = "username"
-    password = "password"
-    conn_timeout = "conn_timeout"
-    auth_timeout = "auth_timeout"
-    banner_timeout = "banner_timeout"
-    blocking_timeout = "blocking_timeout"
-    timeout = "timeout"
-    session_timeout = "session_timeout"
-    keepalive = "keepalive"
-    allow_agent = "allow_agent"
-    use_keys = "use_keys"
-    fast_cli = "fast_cli"
-    encoding = "encoding"
-    default_enter = "default_enter"
-
-
-class NetmikoValue:
-    terminal = "terminal_server"
-
-
 class JsonKey:
     jsonrpc = "jsonrpc"
     id = "id"
@@ -168,14 +167,24 @@ class JsonKey:
     items = "items"
     default = "default"
     enum = "enum"
+    annotations = "annotations"
+    read_only = "readOnlyHint"
+    destructive = "destructiveHint"
+    idempotent = "idempotentHint"
+    open_world = "openWorldHint"
+    resources = "resources"
+    prompts = "prompts"
 
 
 class RpcMethod:
     initialize = "initialize"
     initialized = "notifications/initialized"
+    cancelled = "notifications/cancelled"
     ping = "ping"
     tools_list = "tools/list"
     tools_call = "tools/call"
+    resources_list = "resources/list"
+    prompts_list = "prompts/list"
 
 
 class RpcValue:
@@ -188,6 +197,10 @@ class RpcValue:
     array = "array"
 
 
+class HostSep:
+    tag = "#"
+
+
 class Text:
     bom = "\ufeff"
     encoding = "utf-8"
@@ -195,10 +208,11 @@ class Text:
 
 
 class Log:
-    name = "ssh_sftp_mcp"
+    name = "remctl_mcp"
     fmt = "%(asctime)s %(levelname)s [%(name)s] %(message)s"
     date = "%Y-%m-%d %H:%M:%S"
-    level = "SSH_SFTP_MCP_LOG_LEVEL"
+    level = Env.log_level
+    legacy_level = Env.legacy_log_level
     default = "INFO"
     ready = "logging ready"
 
@@ -262,6 +276,15 @@ class Field:
     ssl = "ssl"
     auth = "auth"
     verified = "verified"
+    key_path = "key_path"
+    use_agent = "use_agent"
+    name = "name"
+    tag = "tag"
+    raw_output = "raw_output"
+    truncated = "truncated"
+    buffer_start_cursor = "buffer_start_cursor"
+    signal = "signal"
+    rename_from = "rename_from"
 
 
 class LiveEnv:
@@ -305,59 +328,35 @@ class LiveMarker:
 
 
 class Tool:
-    register = "ssh_register"
-    update = "ssh_update"
-    delete = "ssh_delete"
-    connect = "ssh_connect"
-    send = "ssh_send_input"
-    send_many = "ssh_send_many"
-    output = "ssh_read_output"
-    once = "ssh_temp_exec"
-    sessions = "ssh_list_sessions"
-    close = "ssh_close"
-    status = "ssh_status"
-    upload = "sftp_upload"
-    download = "sftp_download"
-    servers = "ssh_list_servers"
+    host_upsert = "remctl_host_upsert"
+    host_delete = "remctl_host_delete"
+    host_list = "remctl_host_list"
+    session_open = "remctl_session_open"
+    session_send = "remctl_session_send"
+    session_send_many = "remctl_session_send_many"
+    session_read = "remctl_session_read"
+    session_info = "remctl_session_info"
+    session_close = "remctl_session_close"
+    exec = "remctl_exec"
+    file_upload = "remctl_file_upload"
+    file_download = "remctl_file_download"
     version = "service_version"
     service_start = "service_start"
-    winrm_register = "winrm_register"
-    winrm_connect = "winrm_connect"
-    winrm_send = "winrm_send_input"
-    winrm_output = "winrm_read_output"
-    winrm_once = "winrm_temp_exec"
-    winrm_upload = "winrm_upload"
-    winrm_download = "winrm_download"
-    winrm_close = "winrm_close"
-    winrm_sessions = "winrm_list_sessions"
 
 
 class ToolDesc:
-    register = "Register one SSH server by IP with plaintext password credentials."
-    update = "Update a registered SSH server. Use old_ip when changing ip."
-    delete = "Delete one registered SSH server by IP and close its live sessions."
-    connect = "Open a persistent interactive SSH shell session for a registered IP. Return session_id and include that session_id in the model's user-facing response so later calls can reuse it."
-    send = "Send input to an existing persistent interactive SSH session. Use host/docker/k8s for shell commands. Use raw for REPL programs such as psql so SQL and backslash meta-commands are sent unchanged. Return session_id and command_id; include session_id in the model's user-facing response and read output with ssh_read_output."
-    send_many = "Send inputs to multiple persistent interactive SSH sessions concurrently. Each item follows ssh_send_input shape and returns its session_id."
-    output = "Read buffered output from a persistent interactive SSH session by cursor. Require session_id and include that session_id in the model's user-facing response."
-    once = "Temporarily connect, execute one command, block until stdout/stderr are read, then close. This is a single-use command runner and is not recommended; prefer persistent interactive sessions with ssh_connect, ssh_send_input, and ssh_read_output."
-    sessions = "List existing sessions for an IP, including disconnected sessions."
-    close = "Close all sessions for an IP, or one session when session_id is supplied."
-    status = "Return session status and optional command status."
-    upload = "Upload one file with bounded AsyncSSH parallel writes. Always verify SHA-256 before publishing; auto uses remote hashing or full readback. workers=1..128, block_size=4096..131072."
-    download = "Download one file with bounded AsyncSSH parallel reads. Always verify SHA-256 before replacing the local target; auto uses remote hashing or full readback. workers=1..128, block_size=4096..131072."
-    servers = "List registered SSH servers without passwords."
-    version = "Return the current hot-reload service version timestamp."
-    service_start = "Start or verify the local SSH/SFTP backend service process."
-    winrm_register = "Register one Windows host for WinRM. Default port is 5985 (HTTP) or 5986 when ssl is true. Password is stored in plaintext like SSH registrations."
-    winrm_connect = "Open a persistent WinRM PowerShell runspace for a registered host and return session_id. Later winrm_send_input calls reuse that runspace, so location and variables persist. Include session_id in the user-facing reply."
-    winrm_send = "Run a command in an existing WinRM session. shell=powershell (default) reuses runspace state. shell=cmd runs one cmd.exe process on the same connection and returns its exit code. Read output with winrm_read_output."
-    winrm_output = "Read stdout captured for a WinRM session command. Include session_id in the user-facing reply."
-    winrm_once = "Open WinRM, run one command, return stdout, stderr, and exit_code, then close. This does not leave a reusable session."
-    winrm_upload = "Upload one file over the host's WinRM connection. Pass session_id to reuse that session's working directory for a relative remote_path. The copy is checksum-verified before it is reported."
-    winrm_download = "Download one file over the host's WinRM connection. Pass session_id to resolve a relative remote_path against that session. The copy is checksum-verified before the local file is published."
-    winrm_close = "Close WinRM sessions for an IP, or one session when session_id is supplied."
-    winrm_sessions = "List WinRM and SSH sessions stored for an IP."
+    host_upsert = "Register or update a remote host (SSH or WinRM). Key is <ip> or <ip>#<tag>; pass rename_from to rename."
+    host_delete = "Delete a registered host (ip or ip#tag) and close its active sessions."
+    host_list = "List registered hosts without passwords; optionally filter by protocol or tag."
+    session_open = "Open a persistent interactive session (SSH PTY or WinRM runspace) for a registered host. Include session_id in replies."
+    session_send = "Send command, raw REPL input, or control signal (mode=signal, e.g. SIGINT/CTRL_C/EOF) to a persistent session."
+    session_send_many = "Send inputs to multiple persistent sessions concurrently."
+    session_read = "Read sanitized buffered output from a persistent session by cursor (set raw_output=true for raw ANSI)."
+    session_info = "Get status of a session (and optional command_id), or list sessions for a host (or all hosts)."
+    session_close = "Close one session by session_id, or all sessions for a host."
+    exec = "Run one-shot command on a registered host or inline credentials (returns stdout, stderr, exit_code) without keeping a session."
+    file_upload = "Upload a file with SHA-256 verification (AsyncSSH SFTP or WinRM by host protocol)."
+    file_download = "Download a file with SHA-256 verification (AsyncSSH SFTP or WinRM by host protocol)."
 
 
 class Msg:
@@ -365,6 +364,7 @@ class Msg:
     missing = "missing required argument"
     duplicate_ip = "ip already registered"
     unknown_ip = "ip is not registered"
+    ambiguous_ip = "multiple tagged hosts match ip; specify <ip>#<tag>"
     unknown_session = "session not found"
     unknown_command = "command not found"
     disconnected = "ssh session is disconnected"
@@ -373,6 +373,7 @@ class Msg:
     tool_not_found = "tool not found"
     invalid_json = "invalid json"
     invalid_request = "invalid request"
+    invalid_params = "invalid params"
     bad_store = "registered server json is invalid; keeping last known registry"
     deleted = "deleted"
     updated = "updated"
@@ -391,6 +392,9 @@ class Msg:
     bad_auth = "auth must be ntlm, basic, credssp, or negotiate"
     bad_shell = "shell must be powershell or cmd"
     winrm_failed = "winrm command failed"
+    idle_expired = "session expired due to idle timeout"
+    bad_signal = "unsupported control signal"
+    signal_sent = "control signal sent"
 
 
 class Osc:
@@ -437,6 +441,7 @@ class ExecMode(Enum):
     docker = "docker"
     k8s = "k8s"
     raw = "raw"
+    signal = "signal"
 
 
 class Prompt:
@@ -451,6 +456,31 @@ class Shell:
 
 class Regex:
     ansi = r"\x1b\[[0-?]*[ -/]*[@-~]"
+    esc = r"\x1b[@-Z\\-_]|\x1b[()#][0-9A-Za-z]"
+    ctrl = r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]"
+
+
+class Signal:
+    ctrl_c = "\x03"
+    ctrl_d = "\x04"
+    ctrl_z = "\x1a"
+    ctrl_backslash = "\x1c"
+    raw_values = (ctrl_c, ctrl_d, ctrl_z, ctrl_backslash)
+    named = {
+        "SIGINT": ctrl_c,
+        "INT": ctrl_c,
+        "CTRL_C": ctrl_c,
+        "CTRL+C": ctrl_c,
+        "EOF": ctrl_d,
+        "CTRL_D": ctrl_d,
+        "CTRL+D": ctrl_d,
+        "SIGTSTP": ctrl_z,
+        "TSTP": ctrl_z,
+        "CTRL_Z": ctrl_z,
+        "CTRL+Z": ctrl_z,
+        "SIGQUIT": ctrl_backslash,
+        "QUIT": ctrl_backslash,
+    }
 
 
 class Limits:
@@ -470,3 +500,6 @@ class Limits:
     batch_workers = 8
     sftp_prefetch = 64
     transfer_timeout = None
+    idle_ttl = 1800.0
+    max_output_bytes = 4194304
+    reap_interval = 30.0

@@ -6,18 +6,18 @@ import uuid
 from pathlib import Path
 
 from .constants import (
-    Auth,
     CommandStatus,
     Field,
     Msg,
     Origin,
     SessionStatus,
-    Text,
     WinrmDefault,
     WinrmShell,
 )
+from .drivers.winrm import PypsrpLink
+from .governance import OutputRingBuffer, OutputSanitizer
 from .log import LogFactory
-from .models import CommandInfo, OutputChunk, ServerInfo, SessionView
+from .models import CommandInfo, ServerInfo, SessionView
 from .transfer_constants import TransferError, TransferMode, TransferResult
 
 
@@ -61,157 +61,8 @@ class HashText:
         return digest.hexdigest()
 
 
-class PypsrpLink:
-    def __init__(self, info: ServerInfo):
-        self.info = info
-        self.client = None
-        self.pool = None
-        self.dead = False
-        self.log = LogFactory.get()
-
-    def alive(self) -> bool:
-        return self.client is not None and not self.dead
-
-    def open(self) -> None:
-        from pypsrp.client import Client
-
-        encryption = "auto"
-        if self.info.auth == Auth.basic and not self.info.ssl:
-            encryption = "never"
-        self.client = Client(
-            self.info.ip,
-            port=self.info.port,
-            username=self.info.username,
-            password=self.info.password,
-            ssl=self.info.ssl,
-            cert_validation=False,
-            auth=self.info.auth,
-            encryption=encryption,
-            connection_timeout=WinrmDefault.connect_timeout,
-            read_timeout=WinrmDefault.read_timeout,
-            operation_timeout=WinrmDefault.operation_timeout,
-            max_envelope_size=WinrmDefault.envelope,
-        )
-        self.dead = False
-        self.log.info("winrm open ip=%s port=%s user=%s ssl=%s", self.info.ip, self.info.port, self.info.username, self.info.ssl)
-
-    def close(self) -> None:
-        if self.pool is not None:
-            try:
-                self.pool.close()
-            except Exception:
-                self.log.exception("winrm pool close failed ip=%s", self.info.ip)
-            self.pool = None
-        if self.client is not None:
-            try:
-                self.client.close()
-            except Exception:
-                self.log.exception("winrm client close failed ip=%s", self.info.ip)
-            self.client = None
-
-    def ensure(self) -> None:
-        if not self.alive():
-            raise RuntimeError(Msg.disconnected)
-        if self.pool is None:
-            from pypsrp.powershell import RunspacePool
-
-            self.pool = RunspacePool(self.client.wsman)
-            self.pool.open()
-
-    def run_ps(self, script: str) -> tuple[str, str, int]:
-        from pypsrp.powershell import PowerShell
-
-        self.ensure()
-        shell = PowerShell(self.pool)
-        shell.add_script(script, use_local_scope=False)
-        shell.add_cmdlet("Out-String").add_parameter("Stream")
-        try:
-            shell.invoke()
-        except Exception:
-            self.dead = True
-            raise
-        text = "\n".join(str(item) for item in shell.output)
-        err = "\n".join(str(item) for item in shell.streams.error)
-        if shell.had_errors:
-            return text, err, 1
-        return text, err, self.exit_code()
-
-    def exit_code(self) -> int:
-        from pypsrp.powershell import PowerShell
-
-        shell = PowerShell(self.pool)
-        shell.add_script("if ($null -eq $LASTEXITCODE) { 0 } else { [int]$LASTEXITCODE }", use_local_scope=False)
-        try:
-            values = shell.invoke()
-        except Exception:
-            self.dead = True
-            raise
-        if not values:
-            return 0
-        try:
-            return int(str(values[-1]).strip())
-        except ValueError:
-            return 0
-
-    def run_cmd(self, command: str) -> tuple[str, str, int]:
-        if not self.alive():
-            raise RuntimeError(Msg.disconnected)
-        try:
-            out, err, code = self.client.execute_cmd(command)
-        except Exception:
-            self.dead = True
-            raise
-        return out, err, int(code)
-
-    def copy(self, local_path: str, remote_path: str) -> str:
-        if not self.alive():
-            raise RuntimeError(Msg.disconnected)
-        try:
-            return self.client.copy(local_path, remote_path)
-        except Exception:
-            self.dead = True
-            raise
-
-    def fetch(self, remote_path: str, local_path: str) -> None:
-        if not self.alive():
-            raise RuntimeError(Msg.disconnected)
-        try:
-            self.client.fetch(remote_path, local_path)
-        except Exception:
-            self.dead = True
-            raise
-
-
-class WinrmBuffer:
-    def __init__(self) -> None:
-        self.seq = 0
-        self.chunks: list[OutputChunk] = []
-
-    def add(self, text: str) -> None:
-        if not text:
-            return
-        start = self.seq
-        self.seq += len(text)
-        self.chunks.append(OutputChunk(seq=self.seq, text=text, start=start))
-
-    def slice(self, cursor: int, limit: int, start_seq: int) -> tuple[str, int]:
-        start = max(cursor, start_seq)
-        text = ""
-        nxt = start
-        for chunk in self.chunks:
-            if chunk.seq <= start:
-                continue
-            if len(text) >= limit:
-                break
-            pos = max(start, chunk.start)
-            part = chunk.text[pos - chunk.start:pos - chunk.start + limit - len(text)]
-            text += part
-            nxt = pos + len(part)
-        return text, nxt
-
-
 class WinrmSession:
-    def __init__(self, info: ServerInfo, origin: Origin, link: PypsrpLink | None = None):
+    def __init__(self, info: ServerInfo, origin: Origin, link: PypsrpLink | None = None, max_output_bytes: int | None = None):
         self.id = uuid.uuid4().hex
         self.info = info
         self.origin = origin
@@ -222,7 +73,7 @@ class WinrmSession:
         self.last_seen_at = self.started_at
         self.commands: dict[str, CommandInfo] = {}
         self.errors: dict[str, str] = {}
-        self.buf = WinrmBuffer()
+        self.buf = OutputRingBuffer(max_bytes=max_output_bytes)
         self.log = LogFactory.get()
 
     def conn(self) -> dict:
@@ -251,6 +102,8 @@ class WinrmSession:
             started_at=self.started_at,
             last_seen_at=self.last_seen_at,
             protocol=self.info.protocol,
+            name=self.info.name,
+            tag=self.info.tag,
         )
 
     def probe(self) -> bool:
@@ -262,9 +115,11 @@ class WinrmSession:
             return False
         return True
 
-    def close(self) -> dict:
+    def close(self, reason: str = "") -> dict:
         self.log.info("winrm close session=%s ip=%s", self.id, self.info.ip)
         self.status = SessionStatus.closed
+        if reason:
+            self.reason = reason
         try:
             self.link.close()
         except Exception:
@@ -314,7 +169,7 @@ class WinrmSession:
         data[Field.shell] = shell
         return data
 
-    def output(self, command_id: str | None, cursor: int, limit: int) -> dict:
+    def output(self, command_id: str | None, cursor: int, limit: int, raw_output: bool = False) -> dict:
         start_seq = 0
         cmd = None
         if command_id:
@@ -322,15 +177,22 @@ class WinrmSession:
                 raise KeyError(Msg.unknown_command)
             cmd = self.commands[command_id]
             start_seq = cmd.start_seq
-        text, nxt = self.buf.slice(cursor, limit, start_seq)
+        text, nxt, truncated, buf_start = self.buf.read(cursor, limit, start_seq)
+        err = self.errors.get(command_id or "", "")
+        if not raw_output:
+            text = OutputSanitizer.clean(text)
+            err = OutputSanitizer.clean(err)
+        self.last_seen_at = time.time()
         data = {
             Field.session_id: self.id,
             Field.command_id: command_id,
             Field.output: text,
             Field.cursor: cursor,
             Field.next_cursor: nxt,
+            Field.truncated: truncated,
+            Field.buffer_start_cursor: buf_start,
             Field.status: self.status.value,
-            Field.stderr: self.errors.get(command_id or "", ""),
+            Field.stderr: err,
         }
         if cmd:
             data[Field.exit_code] = cmd.exit_code
@@ -361,8 +223,13 @@ class WinrmOnce:
                 out, err, code = link.run_ps(command)
         finally:
             link.close()
+        raw = Flags.on(opts.get(Field.raw_output), False)
+        if not raw:
+            out = OutputSanitizer.clean(out)
+            err = OutputSanitizer.clean(err)
         return {
             Field.ip: info.ip,
+            Field.name: info.name,
             Field.port: info.port,
             Field.username: info.username,
             Field.protocol: info.protocol,

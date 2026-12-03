@@ -1,8 +1,8 @@
 import sys
 
 from .constants import Arg, Msg
-from .rpc import StdioApp
 from .log import LogFactory
+from .rpc import StdioApp
 from .service_client import ServiceConfig
 from .service_daemon import ServiceDaemon
 
@@ -25,4 +25,9 @@ class Main:
         return Arg.service in sys.argv[1:]
 
 
-Main.run()
+def main() -> None:
+    Main.run()
+
+
+if __name__ == "__main__":
+    main()

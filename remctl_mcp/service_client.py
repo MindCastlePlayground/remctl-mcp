@@ -14,12 +14,13 @@ from .log import LogFactory
 
 class ServiceConfig:
     def __init__(self, host: str | None = None, port: int | None = None, start: bool | None = None) -> None:
-        self.host = host or os.environ.get(Env.service_host, ServiceDefault.host)
-        self.port = port if port is not None else int(os.environ.get(Env.service_port, ServiceDefault.port))
+        self.host = host or Env.get(Env.service_host, Env.legacy_service_host, ServiceDefault.host) or ServiceDefault.host
+        port_raw = Env.get(Env.service_port, Env.legacy_service_port)
+        self.port = port if port is not None else int(port_raw if port_raw is not None else ServiceDefault.port)
         self.start = self.auto() if start is None else start
 
     def auto(self) -> bool:
-        value = os.environ.get(Env.service_start, "1").lower()
+        value = (Env.get(Env.service_start, Env.legacy_service_start, "1") or "1").lower()
         return value not in (EnvValue.false, EnvValue.no, EnvValue.off)
 
 
@@ -53,7 +54,7 @@ class ServiceProc:
         env[Env.service_host] = self.cfg.host
         env[Env.service_port] = str(self.cfg.port)
         env[Env.pythonpath] = self.path(env.get(Env.pythonpath, ""))
-        python = os.environ.get(Env.python, sys.executable)
+        python = Env.get(Env.python, Env.legacy_python, sys.executable) or sys.executable
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         self.log.info("service start host=%s port=%s python=%s", self.cfg.host, self.cfg.port, python)
         self.proc = subprocess.Popen(
