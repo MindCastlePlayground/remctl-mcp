@@ -116,6 +116,7 @@ class ToolCatalog:
             Field.namespace: text(),
             Field.pod: text(),
             Field.shell: text(),
+            Field.wait_ms: integer(0),
         }, [Field.session_id, Field.input])
         upsert_cmd_item = Schemas.one_of([
             text("Command string to execute on host."),
@@ -203,8 +204,12 @@ class ToolCatalog:
                     Field.session_id: text(),
                     Field.command_id: text(),
                     Field.cursor: integer(0),
-                    Field.limit: integer(Default.read),
+                    Field.limit: integer(),
                     Field.raw_output: flag(False),
+                    Field.grep: text("Regex or substring filter."),
+                    Field.context_lines: integer(0),
+                    Field.head: integer(),
+                    Field.tail: integer(),
                 }, [Field.session_id]),
                 hints(read_only=True, idempotent=True),
             ),
@@ -354,6 +359,35 @@ class ToolService:
     def result(self, data: dict | list, is_error: bool) -> dict:
         return ToolResult.make(data, is_error)
 
+    def list_resources(self) -> list[dict]:
+        return self.manager.artifacts.list_uris()
+
+    def read_resource(self, uri: str) -> dict:
+        from urllib.parse import parse_qs, urlsplit
+        parsed = urlsplit(uri)
+        base_uri = f"{parsed.scheme}://{parsed.netloc}{parsed.path}" if parsed.scheme else uri
+        qs = parse_qs(parsed.query)
+        start_line = int(qs["start_line"][0]) if "start_line" in qs else 1
+        limit_lines = int(qs["limit_lines"][0]) if "limit_lines" in qs else 120
+        tail = int(qs["tail"][0]) if "tail" in qs else None
+        grep = qs["grep"][0] if "grep" in qs else None
+        ctx = int(qs["context_lines"][0]) if "context_lines" in qs else 0
+        data = self.manager.artifacts.read(
+            base_uri,
+            start_line=start_line,
+            limit_lines=limit_lines,
+            tail=tail,
+            grep=grep,
+            context_lines=ctx,
+        )
+        return {
+            JsonKey.contents: [{
+                JsonKey.uri: uri,
+                JsonKey.mime_type: "text/plain",
+                JsonKey.text: data[Field.output],
+            }]
+        }
+
 
 class ToolFacade:
     def __init__(self, client: ToolClient | None = None):
@@ -375,6 +409,35 @@ class ToolFacade:
 
     def result(self, data: dict | list, is_error: bool) -> dict:
         return ToolResult.make(data, is_error)
+
+    def list_resources(self) -> list[dict]:
+        return self.manager.artifacts.list_uris()
+
+    def read_resource(self, uri: str) -> dict:
+        from urllib.parse import parse_qs, urlsplit
+        parsed = urlsplit(uri)
+        base_uri = f"{parsed.scheme}://{parsed.netloc}{parsed.path}" if parsed.scheme else uri
+        qs = parse_qs(parsed.query)
+        start_line = int(qs["start_line"][0]) if "start_line" in qs else 1
+        limit_lines = int(qs["limit_lines"][0]) if "limit_lines" in qs else 120
+        tail = int(qs["tail"][0]) if "tail" in qs else None
+        grep = qs["grep"][0] if "grep" in qs else None
+        ctx = int(qs["context_lines"][0]) if "context_lines" in qs else 0
+        data = self.manager.artifacts.read(
+            base_uri,
+            start_line=start_line,
+            limit_lines=limit_lines,
+            tail=tail,
+            grep=grep,
+            context_lines=ctx,
+        )
+        return {
+            JsonKey.contents: [{
+                JsonKey.uri: uri,
+                JsonKey.mime_type: "text/plain",
+                JsonKey.text: data[Field.output],
+            }]
+        }
 
 
 class ToolFactory:

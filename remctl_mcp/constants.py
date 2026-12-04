@@ -179,6 +179,9 @@ class JsonKey:
     open_world = "openWorldHint"
     resources = "resources"
     prompts = "prompts"
+    uri = "uri"
+    contents = "contents"
+    mime_type = "mimeType"
 
 
 class RpcMethod:
@@ -189,6 +192,7 @@ class RpcMethod:
     tools_list = "tools/list"
     tools_call = "tools/call"
     resources_list = "resources/list"
+    resources_read = "resources/read"
     prompts_list = "prompts/list"
 
 

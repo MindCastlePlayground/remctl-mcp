@@ -10,7 +10,7 @@ from pathlib import Path
 
 from .constants import Auth, CommandStatus, Default, ExecMode, Field, Limits, Msg, Origin, Osc, OutputConst, Prompt, Protocol, Regex, ServiceEntry, ServiceFile, ServiceName, SessionStatus, Shell, Signal, Text, WinrmDefault
 from .drivers.ssh import AsyncSshDriver
-from .governance import GovernanceConfig, OutputArtifactStore, OutputGuard, OutputRingBuffer, OutputSanitizer, SignalResolver
+from .governance import GovernanceConfig, OutputArtifactStore, OutputFilter, OutputGuard, OutputRingBuffer, OutputSanitizer, SignalResolver
 from .log import LogFactory
 from .models import CommandInfo, HostKey, ServerInfo, SessionView
 from .service_host import ServiceHost, ServiceSpec
@@ -57,6 +57,7 @@ class LocalPath:
 
 class Screen:
     end = re.compile(Osc.end)
+    wait_prompt = re.compile(OutputConst.prompt_wait_pattern)
 
     @classmethod
     def plain(cls, text: str) -> str:
@@ -281,6 +282,49 @@ class SshSession:
                 cmd.status = CommandStatus.running
         return cmd.data() | {Field.session_id: self.id}
 
+    def wait_command(self, command_id: str, wait_ms: int, store: OutputArtifactStore | None = None) -> dict:
+        ms = max(0, min(int(wait_ms), 30000))
+        deadline = time.monotonic() + (ms / 1000.0)
+        interactive = False
+        while True:
+            with self.lock:
+                cmd = self.commands.get(command_id)
+                if cmd is None:
+                    raise KeyError(Msg.unknown_command)
+                if cmd.status in (CommandStatus.done, CommandStatus.failed):
+                    break
+                preview, _, _, _ = self.buf.read(cmd.start_seq, OutputConst.compact_read_limit, cmd.start_seq)
+                cleaned_tail = Screen.plain(preview)[-512:]
+                if cleaned_tail and Screen.wait_prompt.search(cleaned_tail):
+                    interactive = True
+                    break
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(Limits.poll)
+        with self.lock:
+            cmd = self.commands[command_id]
+            done = cmd.status in (CommandStatus.done, CommandStatus.failed)
+            base = cmd.data() | {Field.session_id: self.id, Field.done: done}
+            text, nxt, truncated, buf_start = self.buf.read(cmd.start_seq, GovernanceConfig.default_read_limit(), cmd.start_seq)
+            rendered = self.clean(text, cmd)
+            guarded = OutputGuard.guard_text(
+                rendered,
+                is_error=(cmd.exit_code not in (None, 0) or cmd.status == CommandStatus.failed),
+                store=store,
+            )
+            base[Field.output] = guarded[Field.output]
+            base[Field.next_cursor] = nxt
+            base[Field.truncated] = truncated or guarded[Field.truncated]
+            base[Field.buffer_start_cursor] = buf_start
+            base[Field.total_bytes] = guarded[Field.total_bytes]
+            base[Field.total_lines] = guarded[Field.total_lines]
+            for key in (Field.output_id, Field.artifact_path, Field.artifact_uri):
+                if key in guarded:
+                    base[key] = guarded[key]
+            if interactive and not done:
+                base[Field.reason] = "interactive prompt detected; send raw input"
+            return base
+
     def active(self) -> CommandInfo | None:
         for cmd in sorted(self.commands.values(), key=lambda item: item.started_at):
             if cmd.status in (CommandStatus.queued, CommandStatus.running):
@@ -335,7 +379,14 @@ class SshSession:
             return Text.empty
         return match.group(0)
 
-    def output(self, command_id: str | None, cursor: int, limit: int, raw_output: bool = False) -> dict:
+    def output(
+        self,
+        command_id: str | None,
+        cursor: int,
+        limit: int,
+        raw_output: bool = False,
+        opts: dict | None = None,
+    ) -> dict:
         with self.lock:
             start_seq = 0
             cmd = None
@@ -347,16 +398,27 @@ class SshSession:
             text, next_cursor, truncated, buf_start = self.buf.read(cursor, limit, start_seq)
             self.last_seen_at = time.time()
             rendered = text if raw_output else self.clean(text, cmd)
-            return {
+            cfg = opts if isinstance(opts, dict) else {}
+            filtered_text, was_filtered = OutputFilter.apply(
+                rendered,
+                grep=cfg.get(Field.grep),
+                context_lines=int(cfg.get(Field.context_lines, 0) or 0),
+                head=cfg.get(Field.head),
+                tail=cfg.get(Field.tail),
+            )
+            res = {
                 Field.session_id: self.id,
                 Field.command_id: command_id,
-                Field.output: rendered,
+                Field.output: filtered_text,
                 Field.cursor: cursor,
                 Field.next_cursor: next_cursor,
                 Field.truncated: truncated,
                 Field.buffer_start_cursor: buf_start,
                 Field.status: self.status.value,
             }
+            if was_filtered:
+                res[Field.filtered] = True
+            return res
 
     def clean(self, text: str, cmd: CommandInfo | None = None) -> str:
         text = Screen.plain(text)
@@ -447,10 +509,14 @@ class SessionManager:
         self._stop_reaper.set()
 
     def reap_idle(self, now: float | None = None) -> list[str]:
+        current = time.time() if now is None else now
+        try:
+            self.artifacts.cleanup(now=current)
+        except Exception:
+            pass
         ttl = self.idle_ttl if self.idle_ttl is not None else GovernanceConfig.idle_ttl()
         if ttl <= 0:
             return []
-        current = time.time() if now is None else now
         expired = []
         with self.lock:
             for session in self.sessions.values():
@@ -688,10 +754,45 @@ class SessionManager:
             return self.sessions[session_id]
 
     def send(self, session_id: str, command: str, mode: ExecMode, opts: dict) -> dict:
-        return self.get(session_id).send(command, mode, opts)
+        session = self.get(session_id)
+        res = session.send(command, mode, opts)
+        wait_raw = opts.get(Field.wait_ms) if isinstance(opts, dict) else None
+        if (
+            wait_raw is not None
+            and int(wait_raw) > 0
+            and mode not in (ExecMode.raw, ExecMode.signal)
+            and Field.command_id in res
+            and hasattr(session, "wait_command")
+        ):
+            return session.wait_command(str(res[Field.command_id]), int(wait_raw), store=self.artifacts)
+        return res
 
-    def output(self, session_id: str, command_id: str | None, cursor: int, limit: int, raw_output: bool = False) -> dict:
-        return self.get(session_id).output(command_id, cursor, limit, raw_output=raw_output)
+    def output(
+        self,
+        session_id: str,
+        command_id: str | None,
+        cursor: int,
+        limit: int | None = None,
+        raw_output: bool = False,
+        opts: dict | None = None,
+    ) -> dict:
+        eff_limit = GovernanceConfig.default_read_limit() if limit is None else limit
+        session = self.get(session_id)
+        if isinstance(session, SshSession):
+            return session.output(command_id, cursor, eff_limit, raw_output=raw_output, opts=opts)
+        res = session.output(command_id, cursor, eff_limit, raw_output=raw_output)
+        if isinstance(opts, dict):
+            filtered, was_filtered = OutputFilter.apply(
+                str(res.get(Field.output, "")),
+                grep=opts.get(Field.grep),
+                context_lines=int(opts.get(Field.context_lines, 0) or 0),
+                head=opts.get(Field.head),
+                tail=opts.get(Field.tail),
+            )
+            if was_filtered:
+                res[Field.output] = filtered
+                res[Field.filtered] = True
+        return res
 
     def status(self, session_id: str, command_id: str | None) -> dict:
         session = self.get(session_id)

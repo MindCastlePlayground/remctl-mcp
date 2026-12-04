@@ -92,7 +92,20 @@ class McpServer:
             if method == RpcMethod.tools_list:
                 return Response.ok(req_id, {JsonKey.tools: ToolCatalog.list()})
             if method == RpcMethod.resources_list:
-                return Response.ok(req_id, {JsonKey.resources: []})
+                items = self.service.list_resources() if hasattr(self.service, "list_resources") else []
+                return Response.ok(req_id, {JsonKey.resources: items})
+            if method == RpcMethod.resources_read:
+                uri = params.get(JsonKey.uri)
+                if not isinstance(uri, str) or not uri.strip():
+                    return Response.err(req_id, RpcError.invalid_params, f"{Msg.missing}: {JsonKey.uri}")
+                if not hasattr(self.service, "read_resource"):
+                    return Response.err(req_id, RpcError.method_not_found, str(method))
+                try:
+                    return Response.ok(req_id, self.service.read_resource(uri))
+                except ValueError as exc:
+                    return Response.err(req_id, RpcError.invalid_params, str(exc))
+                except FileNotFoundError as exc:
+                    return Response.err(req_id, RpcError.invalid_params, str(exc))
             if method == RpcMethod.prompts_list:
                 return Response.ok(req_id, {JsonKey.prompts: []})
             if method == RpcMethod.tools_call:

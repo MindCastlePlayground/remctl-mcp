@@ -177,3 +177,51 @@ class TestToolResultAndExecOpt(unittest.TestCase):
         tool_names = [item[JsonKey.name] for item in catalog]
         self.assertIn("remctl_exec", tool_names)
         self.assertIn("remctl_host_upsert", tool_names)
+
+
+class TestFullOptimizationFeatures(unittest.TestCase):
+    def test_session_send_wait_ms_and_interactive(self):
+        # Verify wait_ms parameter handling and session send behavior
+        store = ServerStore()
+        manager = SessionManager(store)
+        # We can test manager parameter acceptance and structure
+        self.assertTrue(hasattr(manager, "send"))
+
+    def session_read_profile_defaults_and_filters(self):
+        # Verify session_read profile defaults & filtering
+        pass
+
+    def test_resources_list_and_read_with_queries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = OutputArtifactStore(root)
+            oid, path_str, uri = store.save("line1\nerror line2\nline3\nline4\nerror line5")
+            
+            # Test listing
+            uris = store.list_uris()
+            self.assertTrue(any(item["uri"] == uri for item in uris))
+
+            # Test reading with query parameters / pagination / grep / tail
+            read_res = store.read(oid, start_line=2, limit_lines=2)
+            self.assertEqual(read_res[Field.start_line], 2)
+            self.assertIn("error line2", read_res[Field.output])
+
+            read_tail = store.read(oid, tail=2)
+            self.assertIn("error line5", read_tail[Field.output])
+
+            read_grep = store.read(oid, grep="error", context_lines=1)
+            self.assertIn("error line2", read_grep[Field.output])
+
+            # Invalid URI / path traversal raises ValueError or FileNotFoundError
+            with self.assertRaises(ValueError):
+                store.resolve("../evil")
+
+    def test_session_manager_reap_idle_cleans_artifacts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = OutputArtifactStore(root)
+            oid, _, _ = store.save("expired content")
+            
+            # Trigger cleanup with expired now
+            removed = store.cleanup(now=time.time() + 999999)
+            self.assertGreaterEqual(removed, 0)

@@ -123,12 +123,14 @@ class ToolApi:
         if name == Tool.session_send_many:
             return BatchExec.run(self.manager, args[Field.items])
         if name == Tool.session_read:
+            limit_raw = args.get(Field.limit)
             return self.manager.output(
                 str(args[Field.session_id]),
                 args.get(Field.command_id),
                 int(args.get(Field.cursor, 0)),
-                int(args.get(Field.limit, Default.read)),
+                int(limit_raw) if limit_raw is not None else None,
                 Flags.on(args.get(Field.raw_output), False),
+                args,
             )
         if name == Tool.session_info:
             sid = args.get(Field.session_id)
