@@ -241,10 +241,15 @@ class OutputFilter:
                     out.append(f"{pos + 1}: {lines[pos]}")
                     prev = pos
                 lines = out
-        if head is not None and head > 0:
+        if head is not None and head > 0 and tail is not None and tail > 0:
+            changed = True
+            if len(lines) > head + tail:
+                omitted = len(lines) - head - tail
+                lines = lines[:head] + [f"... [omitted {omitted} lines] ..."] + lines[-tail:]
+        elif head is not None and head > 0:
             changed = True
             lines = lines[:head]
-        if tail is not None and tail > 0:
+        elif tail is not None and tail > 0:
             changed = True
             lines = lines[-tail:]
         if not changed:
@@ -260,13 +265,16 @@ class OutputArtifactStore:
 
     def save(self, text: str) -> tuple[str, str, str]:
         self.dir.mkdir(parents=True, exist_ok=True)
-        oid = f"{OutputConst.id_prefix}{uuid.uuid4().hex[:16]}"
-        path = self.dir / f"{oid}{OutputConst.ext}"
-        path.write_text(text, encoding=Text.encoding, errors="replace")
         try:
-            os.chmod(path, 0o600)
+            os.chmod(self.dir, 0o700)
         except OSError:
             pass
+        oid = f"{OutputConst.id_prefix}{uuid.uuid4().hex[:16]}"
+        path = self.dir / f"{oid}{OutputConst.ext}"
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        fd = os.open(str(path), flags, 0o600)
+        with os.fdopen(fd, "w", encoding=Text.encoding, errors="replace") as handle:
+            handle.write(text)
         return oid, str(path), f"{OutputConst.uri_prefix}{oid}"
 
     def resolve(self, output_id: str) -> Path:
@@ -449,7 +457,10 @@ class OutputGuard:
         path = ""
         uri = ""
         if store is not None:
-            oid, path, uri = store.save(text)
+            try:
+                oid, path, uri = store.save(text)
+            except OSError:
+                oid = path = uri = ""
         hint = f"; full output -> {oid} ({path})" if oid else ""
         if total_lines <= 2:
             marker = f"... [TRUNCATED: {total_bytes} bytes total{hint}] ..."

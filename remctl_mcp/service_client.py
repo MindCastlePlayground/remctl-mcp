@@ -137,8 +137,4 @@ class ToolClient:
         }
 
     def send(self, req: dict) -> dict:
-        try:
-            return ServiceWire.ask(self.cfg, req)
-        except OSError:
-            self.proc.ready()
-            return ServiceWire.ask(self.cfg, req)
+        return ServiceWire.ask(self.cfg, req)

@@ -162,7 +162,7 @@ class ToolCatalog:
                     Field.max_chars: integer(),
                     Field.timeout: integer(),
                 }, [Field.ip, Field.username]),
-                hints(destructive=False, idempotent=True, open_world=True),
+                hints(destructive=True, idempotent=True, open_world=True),
             ),
             cls.item(
                 Tool.host_delete,

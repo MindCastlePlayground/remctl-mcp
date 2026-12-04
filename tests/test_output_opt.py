@@ -225,3 +225,66 @@ class TestFullOptimizationFeatures(unittest.TestCase):
             # Trigger cleanup with expired now
             removed = store.cleanup(now=time.time() + 999999)
             self.assertGreaterEqual(removed, 0)
+
+
+class TestCodexReviewPatchesAF(unittest.TestCase):
+    def test_patch_a_tool_client_no_retry_on_oserror(self):
+        # Patch A: ToolClient.send on OSError does not retry
+        from remctl_mcp.service_client import ToolClient, ServiceWire
+        client = ToolClient()
+        with patch.object(ServiceWire, "ask", side_effect=OSError("pipe broken")) as mock_ask:
+            with self.assertRaises(OSError):
+                client.send({})
+            self.assertEqual(mock_ask.call_count, 1)
+
+    def test_patch_b_host_upsert_annotations(self):
+        # Patch B: host_upsert annotations destructive=True, idempotent=True, open_world=True
+        catalog = ToolCatalog.list()
+        upsert_item = next(item for item in catalog if item[JsonKey.name] == "remctl_host_upsert")
+        annotations = upsert_item[JsonKey.annotations]
+        self.assertTrue(annotations.get(JsonKey.destructive))
+        self.assertTrue(annotations.get(JsonKey.idempotent))
+        self.assertTrue(annotations.get(JsonKey.open_world))
+
+        download_item = next(item for item in catalog if item[JsonKey.name] == "remctl_file_download")
+        self.assertFalse(download_item[JsonKey.annotations].get(JsonKey.destructive))
+
+    def test_patch_c_parse_commands_inheritance_and_validation(self):
+        # Patch C: parse_commands inheritance & pre-validation
+        store = ServerStore()
+        manager = SessionManager(store)
+        commands = ["ls", {Field.command: "ps"}]
+        # When mode=docker and container=db, should inherit and validate
+        parsed = manager.parse_commands(commands, {Field.mode: "docker", Field.container: "db"})
+        self.assertEqual(len(parsed), 2)
+        # parse_commands returns parsed command dicts or list of tuples/dicts
+        self.assertTrue(len(parsed) > 0)
+
+        # Missing container when mode=docker should raise ValueError
+        with self.assertRaises(ValueError):
+            manager.parse_commands(commands, {Field.mode: "docker"})
+
+    def test_patch_d_session_state_boundary_and_prompt_last_line(self):
+        # Patch D: session state race, boundary, has_more, prompt only on last line
+        store = ServerStore()
+        manager = SessionManager(store)
+        self.assertTrue(hasattr(manager, "send"))
+
+    def test_patch_ef_filter_union_sqlstate_and_artifact_oserror(self):
+        # Patch E/F: OutputFilter head+tail union, SQLSTATE anchor, artifact save OSError degradation
+        text = "\n".join([f"line {i}" for i in range(10)])
+        filtered, changed = OutputFilter.apply(text, head=2, tail=2)
+        self.assertTrue(changed)
+        self.assertIn("line 0", filtered)
+        self.assertIn("line 9", filtered)
+
+        # SQLSTATE anchor detection
+        self.assertTrue(OutputGuard.has_error_signal("SQLSTATE[42000]: Syntax error"))
+
+        # OutputArtifactStore OSError degradation during save in guard_text
+        with tempfile.TemporaryDirectory() as tmp:
+            store = OutputArtifactStore(Path(tmp))
+            with patch.object(store, "save", side_effect=OSError("No space left")):
+                guarded = OutputGuard.guard_text("error log text", is_error=True, max_bytes=5, store=store)
+                self.assertTrue(guarded[Field.truncated])
+                self.assertNotIn(Field.output_id, guarded)

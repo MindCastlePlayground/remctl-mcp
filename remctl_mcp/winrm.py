@@ -177,6 +177,9 @@ class WinrmSession:
                 raise KeyError(Msg.unknown_command)
             cmd = self.commands[command_id]
             start_seq = cmd.start_seq
+            if cmd.end_seq is not None:
+                first = max(cursor, start_seq, self.buf.start_cursor)
+                limit = min(limit, max(0, cmd.end_seq - first))
         text, nxt, truncated, buf_start = self.buf.read(cursor, limit, start_seq)
         err = self.errors.get(command_id or "", "")
         if not raw_output:

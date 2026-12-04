@@ -312,6 +312,7 @@ class Field:
     wait_ms = "wait_ms"
     start_line = "start_line"
     limit_lines = "limit_lines"
+    has_more = "has_more"
 
 
 class LiveEnv:
@@ -539,7 +540,7 @@ class OutputConst:
     artifact_ttl = 86400.0
     artifact_max_bytes = 209715200
     exec_timeout = 60.0
-    error_pattern = r"(?i)\b(error|fatal|exception|traceback|panic|failed|permission denied|denied|segfault|oom|killed|caused by)\b"
+    error_pattern = r"(?i)\b(error|fatal|exception|traceback|panic|failed|permission denied|denied|segfault|oom|killed|caused by|sqlstate)\b"
     prompt_wait_pattern = r"(?i)(password\s*:|passphrase\s*:|continue\?\s*\[[yn]/[yn]\]|\[[yn]/[yn]\]\s*:?\s*$|\(yes/no(?:/\[fingerprint\])?\)\??\s*$)"
     compact_omit_empty = (Field.stderr, Field.reason, Field.tag, Field.key_path)
 

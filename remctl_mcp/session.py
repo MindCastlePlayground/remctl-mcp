@@ -279,7 +279,8 @@ class SshSession:
                 cmd.reason = Msg.raw_sent
         else:
             with self.lock:
-                cmd.status = CommandStatus.running
+                if cmd.status == CommandStatus.queued:
+                    cmd.status = CommandStatus.running
         return cmd.data() | {Field.session_id: self.id}
 
     def wait_command(self, command_id: str, wait_ms: int, store: OutputArtifactStore | None = None) -> dict:
@@ -294,8 +295,9 @@ class SshSession:
                 if cmd.status in (CommandStatus.done, CommandStatus.failed):
                     break
                 preview, _, _, _ = self.buf.read(cmd.start_seq, OutputConst.compact_read_limit, cmd.start_seq)
-                cleaned_tail = Screen.plain(preview)[-512:]
-                if cleaned_tail and Screen.wait_prompt.search(cleaned_tail):
+                cleaned = Screen.plain(preview)[-512:]
+                last_line = cleaned.splitlines()[-1] if cleaned.splitlines() else ""
+                if last_line and Screen.wait_prompt.search(last_line):
                     interactive = True
                     break
             if time.monotonic() >= deadline:
@@ -305,7 +307,11 @@ class SshSession:
             cmd = self.commands[command_id]
             done = cmd.status in (CommandStatus.done, CommandStatus.failed)
             base = cmd.data() | {Field.session_id: self.id, Field.done: done}
-            text, nxt, truncated, buf_start = self.buf.read(cmd.start_seq, GovernanceConfig.default_read_limit(), cmd.start_seq)
+            read_limit = GovernanceConfig.default_read_limit()
+            end_bound = cmd.end_seq if cmd.end_seq is not None else self.seq
+            first = max(cmd.start_seq, self.buf.start_cursor)
+            bounded_limit = min(read_limit, max(0, end_bound - first)) if cmd.end_seq is not None else read_limit
+            text, nxt, truncated, buf_start = self.buf.read(cmd.start_seq, bounded_limit, cmd.start_seq)
             rendered = self.clean(text, cmd)
             guarded = OutputGuard.guard_text(
                 rendered,
@@ -314,6 +320,7 @@ class SshSession:
             )
             base[Field.output] = guarded[Field.output]
             base[Field.next_cursor] = nxt
+            base[Field.has_more] = nxt < end_bound
             base[Field.truncated] = truncated or guarded[Field.truncated]
             base[Field.buffer_start_cursor] = buf_start
             base[Field.total_bytes] = guarded[Field.total_bytes]
@@ -390,11 +397,16 @@ class SshSession:
         with self.lock:
             start_seq = 0
             cmd = None
+            end_bound = self.seq
             if command_id:
                 if command_id not in self.commands:
                     raise KeyError(Msg.unknown_command)
                 cmd = self.commands[command_id]
                 start_seq = cmd.start_seq
+                if cmd.end_seq is not None:
+                    end_bound = cmd.end_seq
+                    first = max(cursor, start_seq, self.buf.start_cursor)
+                    limit = min(limit, max(0, cmd.end_seq - first))
             text, next_cursor, truncated, buf_start = self.buf.read(cursor, limit, start_seq)
             self.last_seen_at = time.time()
             rendered = text if raw_output else self.clean(text, cmd)
@@ -412,6 +424,7 @@ class SshSession:
                 Field.output: filtered_text,
                 Field.cursor: cursor,
                 Field.next_cursor: next_cursor,
+                Field.has_more: next_cursor < end_bound,
                 Field.truncated: truncated,
                 Field.buffer_start_cursor: buf_start,
                 Field.status: self.status.value,
@@ -559,7 +572,14 @@ class SessionManager:
         return self.open(ServerInfo(ip=ip, port=port, username=username, password=password), Origin.temporary)
 
     @staticmethod
-    def parse_commands(commands: list, base_opts: dict | None = None) -> list[tuple[str, ExecMode, dict]]:
+    def _validate_target(mode: ExecMode, opts: dict) -> None:
+        if mode == ExecMode.docker and not str(opts.get(Field.container, "")):
+            raise ValueError(f"{Msg.missing}: {Field.container}")
+        if mode == ExecMode.k8s and not str(opts.get(Field.pod, "")):
+            raise ValueError(f"{Msg.missing}: {Field.pod}")
+
+    @classmethod
+    def parse_commands(cls, commands: list, base_opts: dict | None = None) -> list[tuple[str, ExecMode, dict]]:
         if not isinstance(commands, list):
             raise TypeError(Msg.bad_commands)
         if len(commands) > Limits.batch:
@@ -570,15 +590,19 @@ class SessionManager:
             if isinstance(item, str):
                 if not item.strip():
                     raise ValueError(Msg.bad_commands)
-                parsed.append((item, ExecMode.host, dict(base)))
+                mode = ExecMode(str(base.get(Field.mode, ExecMode.host.value)))
+                merged = dict(base)
+                cls._validate_target(mode, merged)
+                parsed.append((item, mode, merged))
                 continue
             if isinstance(item, dict):
                 cmd = item.get(Field.command)
                 if not isinstance(cmd, str) or not cmd.strip():
                     raise ValueError(Msg.bad_commands)
-                mode = ExecMode(str(item.get(Field.mode, ExecMode.host.value)))
                 merged = dict(base)
                 merged.update(item)
+                mode = ExecMode(str(merged.get(Field.mode, ExecMode.host.value)))
+                cls._validate_target(mode, merged)
                 parsed.append((cmd, mode, merged))
                 continue
             raise TypeError(Msg.bad_commands)
