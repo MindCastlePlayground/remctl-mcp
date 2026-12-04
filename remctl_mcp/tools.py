@@ -54,6 +54,10 @@ class Schemas:
         return {JsonKey.type: RpcValue.array, JsonKey.items: item}
 
     @staticmethod
+    def one_of(options: list[dict]) -> dict:
+        return {JsonKey.one_of: options}
+
+    @staticmethod
     def mode() -> dict:
         return {JsonKey.type: RpcValue.string, JsonKey.enum: [item.value for item in ExecMode]}
 
@@ -112,6 +116,18 @@ class ToolCatalog:
             Field.pod: text(),
             Field.shell: text(),
         }, [Field.session_id, Field.input])
+        upsert_cmd_item = Schemas.one_of([
+            text("Command string to execute on host."),
+            Schemas.obj({
+                Field.command: text("Command string to execute."),
+                Field.mode: Schemas.mode(),
+                Field.container: text(),
+                Field.namespace: text(),
+                Field.pod: text(),
+                Field.shell: text(),
+                Field.raw_output: flag(False),
+            }, [Field.command]),
+        ])
         cls._cache = [
             cls.item(
                 Tool.host_upsert,
@@ -128,8 +144,11 @@ class ToolCatalog:
                     Field.ssl: flag(False),
                     Field.auth: choice(Auth.values, Auth.ntlm),
                     Field.rename_from: text("Existing ip or ip#tag to rename."),
+                    Field.commands: Schemas.array(upsert_cmd_item),
+                    Field.stop_on_error: flag(False),
+                    Field.raw_output: flag(False),
                 }, [Field.ip, Field.username]),
-                hints(destructive=False, idempotent=True),
+                hints(destructive=False, idempotent=True, open_world=True),
             ),
             cls.item(
                 Tool.host_delete,

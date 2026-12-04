@@ -4,7 +4,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from remctl_mcp.constants import (
     CommandStatus,
@@ -320,6 +320,102 @@ class McpProtocolAndToolsTest(unittest.TestCase):
             d = service.call(Tool.host_delete, {Field.host: "10.0.0.8#web"})
             self.assertFalse(d[JsonKey.is_error])
             self.assertEqual(d[JsonKey.structured][Field.status], Msg.deleted)
+
+    def test_host_upsert_with_commands_passthrough(self):
+        class FakeDriver:
+            instances = []
+
+            def __init__(self, info):
+                self.info = info
+                self.opened = 0
+                self.closed = 0
+                self.calls = []
+                FakeDriver.instances.append(self)
+
+            def open_conn(self):
+                self.opened += 1
+
+            def exec(self, target, timeout=None):
+                self.calls.append(target)
+                if target == "uname -a":
+                    return "\x1b[32mLinux host\x1b[0m\n", "", 0
+                if "docker exec" in target:
+                    return "uid=0(root)\n", "", 0
+                return "", "not found", 127
+
+            def close(self):
+                self.closed += 1
+
+        with tempfile.TemporaryDirectory() as tmp, patch("remctl_mcp.session.AsyncSshDriver", FakeDriver):
+            service = ToolService(SessionManager(ServerStore(Path(tmp))))
+            res = service.call(Tool.host_upsert, {
+                Field.ip: "10.0.0.10",
+                Field.tag: "node1",
+                Field.username: "ops",
+                Field.password: "pw",
+                Field.commands: [
+                    "uname -a",
+                    {Field.command: "id", Field.mode: ExecMode.docker.value, Field.container: "web"},
+                    "bad_cmd",
+                ],
+            })
+            self.assertFalse(res[JsonKey.is_error])
+            body = res[JsonKey.structured]
+            self.assertEqual(body[Field.name], "10.0.0.10#node1")
+            self.assertFalse(body[Field.ok])
+            self.assertEqual(len(body[Field.results]), 3)
+            self.assertEqual(body[Field.results][0][Field.output], "Linux host\n")
+            self.assertTrue(body[Field.results][0][Field.ok])
+            self.assertEqual(body[Field.results][1][Field.mode], ExecMode.docker.value)
+            self.assertTrue(body[Field.results][1][Field.ok])
+            self.assertEqual(body[Field.results][2][Field.exit_code], 127)
+            self.assertFalse(body[Field.results][2][Field.ok])
+            # Reused single SSH connection for all commands
+            self.assertEqual(len(FakeDriver.instances), 1)
+            self.assertEqual(FakeDriver.instances[0].opened, 1)
+            self.assertEqual(FakeDriver.instances[0].closed, 1)
+            self.assertEqual(len(FakeDriver.instances[0].calls), 3)
+
+    def test_host_upsert_commands_stop_on_error_and_validation(self):
+        class FakeDriver:
+            def __init__(self, info):
+                self.calls = []
+
+            def open_conn(self):
+                pass
+
+            def exec(self, target, timeout=None):
+                self.calls.append(target)
+                if target == "fail":
+                    return "", "boom", 1
+                return "ok", "", 0
+
+            def close(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp, patch("remctl_mcp.session.AsyncSshDriver", FakeDriver):
+            store = ServerStore(Path(tmp))
+            service = ToolService(SessionManager(store))
+            # Invalid commands fail fast before persisting host
+            bad = service.call(Tool.host_upsert, {
+                Field.ip: "10.0.0.11",
+                Field.username: "ops",
+                Field.commands: [""],
+            })
+            self.assertTrue(bad[JsonKey.is_error])
+            self.assertFalse(store.has("10.0.0.11"))
+
+            # stop_on_error=True stops after first failing command
+            res = service.call(Tool.host_upsert, {
+                Field.ip: "10.0.0.11",
+                Field.username: "ops",
+                Field.commands: ["ok1", "fail", "never_run"],
+                Field.stop_on_error: True,
+            })
+            self.assertFalse(res[JsonKey.is_error])
+            body = res[JsonKey.structured]
+            self.assertFalse(body[Field.ok])
+            self.assertEqual([r[Field.command] for r in body[Field.results]], ["ok1", "fail"])
 
     def test_env_fallback_and_default_home_and_factory(self):
         old_new = os.environ.pop(Env.home, None)

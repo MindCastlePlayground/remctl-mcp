@@ -491,6 +491,48 @@ class SessionManager:
     def temp(self, ip: str, port: int, username: str, password: str) -> dict:
         return self.open(ServerInfo(ip=ip, port=port, username=username, password=password), Origin.temporary)
 
+    @staticmethod
+    def parse_commands(commands: list, base_opts: dict | None = None) -> list[tuple[str, ExecMode, dict]]:
+        if not isinstance(commands, list):
+            raise TypeError(Msg.bad_commands)
+        if len(commands) > Limits.batch:
+            raise ValueError(f"{Msg.batch_too_large}: {Limits.batch}")
+        base = base_opts if isinstance(base_opts, dict) else {}
+        parsed: list[tuple[str, ExecMode, dict]] = []
+        for item in commands:
+            if isinstance(item, str):
+                if not item.strip():
+                    raise ValueError(Msg.bad_commands)
+                parsed.append((item, ExecMode.host, dict(base)))
+                continue
+            if isinstance(item, dict):
+                cmd = item.get(Field.command)
+                if not isinstance(cmd, str) or not cmd.strip():
+                    raise ValueError(Msg.bad_commands)
+                mode = ExecMode(str(item.get(Field.mode, ExecMode.host.value)))
+                merged = dict(base)
+                merged.update(item)
+                parsed.append((cmd, mode, merged))
+                continue
+            raise TypeError(Msg.bad_commands)
+        return parsed
+
+    @staticmethod
+    def _exec_result(info: ServerInfo, command: str, mode: ExecMode, out: str, err: str, code: int) -> dict:
+        return {
+            Field.ip: info.ip,
+            Field.name: info.name,
+            Field.port: info.port,
+            Field.username: info.username,
+            Field.command: command,
+            Field.mode: mode.value,
+            Field.output: out,
+            Field.stderr: err,
+            Field.exit_code: code,
+            Field.status: CommandStatus.done.value,
+            Field.ok: code == 0,
+        }
+
     def once_info(self, info: ServerInfo, command: str, mode: ExecMode, opts: dict) -> dict:
         if info.protocol == Protocol.winrm.value:
             return WinrmOnce.run(info, command, opts)
@@ -506,19 +548,80 @@ class SessionManager:
             if not raw:
                 out = OutputSanitizer.clean(out)
                 err = OutputSanitizer.clean(err)
-            return {
+            return self._exec_result(info, command, mode, out, err, code)
+        finally:
+            driver.close()
+
+    def once_many(self, info: ServerInfo, commands: list, opts: dict | None = None) -> list[dict]:
+        parsed = self.parse_commands(commands, opts)
+        if not parsed:
+            return []
+        stop_on_error = Flags.on((opts or {}).get(Field.stop_on_error), False)
+        results: list[dict] = []
+        if info.protocol == Protocol.winrm.value:
+            for index, (command, mode, item_opts) in enumerate(parsed):
+                try:
+                    res = WinrmOnce.run(info, command, item_opts)
+                    res[Field.index] = index
+                except Exception as exc:
+                    res = {
+                        Field.index: index,
+                        Field.ip: info.ip,
+                        Field.name: info.name,
+                        Field.command: command,
+                        Field.mode: mode.value,
+                        Field.status: CommandStatus.failed.value,
+                        Field.ok: False,
+                        Field.reason: str(exc),
+                    }
+                results.append(res)
+                if stop_on_error and not res.get(Field.ok):
+                    break
+            return results
+        session = SshSession(info, Origin.temporary)
+        driver = AsyncSshDriver(info)
+        try:
+            driver.open_conn()
+        except Exception as exc:
+            first_cmd, first_mode, _ = parsed[0]
+            return [{
+                Field.index: 0,
                 Field.ip: info.ip,
                 Field.name: info.name,
-                Field.port: info.port,
-                Field.username: info.username,
-                Field.command: command,
-                Field.mode: mode.value,
-                Field.output: out,
-                Field.stderr: err,
-                Field.exit_code: code,
-                Field.status: CommandStatus.done.value,
-                Field.ok: code == 0,
-            }
+                Field.command: first_cmd,
+                Field.mode: first_mode.value,
+                Field.status: CommandStatus.failed.value,
+                Field.ok: False,
+                Field.reason: str(exc),
+            }]
+        session.net = driver
+        session.status = SessionStatus.connected
+        try:
+            for index, (command, mode, item_opts) in enumerate(parsed):
+                try:
+                    target = session.target(command, mode, item_opts)
+                    out, err, code = driver.exec(target, timeout=Limits.transfer_timeout)
+                    raw = Flags.on(item_opts.get(Field.raw_output), False)
+                    if not raw:
+                        out = OutputSanitizer.clean(out)
+                        err = OutputSanitizer.clean(err)
+                    res = self._exec_result(info, command, mode, out, err, code)
+                    res[Field.index] = index
+                except Exception as exc:
+                    res = {
+                        Field.index: index,
+                        Field.ip: info.ip,
+                        Field.name: info.name,
+                        Field.command: command,
+                        Field.mode: mode.value,
+                        Field.status: CommandStatus.failed.value,
+                        Field.ok: False,
+                        Field.reason: str(exc),
+                    }
+                results.append(res)
+                if stop_on_error and not res.get(Field.ok):
+                    break
+            return results
         finally:
             driver.close()
 

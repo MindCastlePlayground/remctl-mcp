@@ -165,6 +165,7 @@ class JsonKey:
     required = "required"
     additional = "additionalProperties"
     items = "items"
+    one_of = "oneOf"
     default = "default"
     enum = "enum"
     annotations = "annotations"
@@ -285,6 +286,9 @@ class Field:
     buffer_start_cursor = "buffer_start_cursor"
     signal = "signal"
     rename_from = "rename_from"
+    commands = "commands"
+    results = "results"
+    stop_on_error = "stop_on_error"
 
 
 class LiveEnv:
@@ -345,7 +349,7 @@ class Tool:
 
 
 class ToolDesc:
-    host_upsert = "Register or update a remote host (SSH or WinRM). Key is <ip> or <ip>#<tag>; pass rename_from to rename."
+    host_upsert = "Register or update a remote host (SSH or WinRM). Key is <ip> or <ip>#<tag>; pass rename_from to rename, or commands to execute right after upsert."
     host_delete = "Delete a registered host (ip or ip#tag) and close its active sessions."
     host_list = "List registered hosts without passwords; optionally filter by protocol or tag."
     session_open = "Open a persistent interactive session (SSH PTY or WinRM runspace) for a registered host. Include session_id in replies."
@@ -395,6 +399,7 @@ class Msg:
     idle_expired = "session expired due to idle timeout"
     bad_signal = "unsupported control signal"
     signal_sent = "control signal sent"
+    bad_commands = "invalid commands list"
 
 
 class Osc:

@@ -83,7 +83,10 @@ class ToolApi:
             port = int(port_raw) if port_raw is not None else self.default_port(protocol, ssl)
             if protocol == Protocol.winrm.value and Field.ssl not in args and port == WinrmDefault.https:
                 ssl = True
-            return self.manager.upsert(
+            commands = args.get(Field.commands)
+            if commands is not None:
+                self.manager.parse_commands(commands, args)
+            data = self.manager.upsert(
                 str(args[Field.ip]),
                 port,
                 str(args[Field.username]),
@@ -96,6 +99,12 @@ class ToolApi:
                 str(args.get(Field.tag, "")),
                 str(args[Field.rename_from]) if args.get(Field.rename_from) else None,
             )
+            if commands:
+                info = self.manager.store.get(data[Field.name])
+                results = self.manager.once_many(info, commands, args)
+                data[Field.results] = results
+                data[Field.ok] = all(bool(item.get(Field.ok)) for item in results)
+            return data
         if name == Tool.host_delete:
             return self.manager.delete(str(args[Field.host]))
         if name == Tool.host_list:
