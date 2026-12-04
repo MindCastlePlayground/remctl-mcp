@@ -22,3 +22,5 @@
 4. Never include unrelated untracked or modified files unless the user explicitly says they belong in the commit.
 5. If the worktree is mixed, use explicit file paths with `git add`; do not use `git add -A`.
 6. Run the relevant checks before pushing when feasible, and report any checks that could not be run.
+7. Commit changes per distinct feature or stage rather than bundling unrelated changes into a single commit.
+8. Mark important baselines and milestones with Git tags (e.g., `baseline-<stage>`) and push tags alongside `main` (`git push origin main --tags`).
