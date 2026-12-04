@@ -296,8 +296,9 @@ class SshSession:
                     break
                 preview, _, _, _ = self.buf.read(cmd.start_seq, OutputConst.compact_read_limit, cmd.start_seq)
                 cleaned = Screen.plain(preview)[-512:]
-                last_line = cleaned.splitlines()[-1] if cleaned.splitlines() else ""
-                if last_line and Screen.wait_prompt.search(last_line):
+                tail_lines = cleaned.splitlines()
+                tail_check = "\n".join(tail_lines[-2:]) if tail_lines else ""
+                if tail_check and Screen.wait_prompt.search(tail_check):
                     interactive = True
                     break
             if time.monotonic() >= deadline:

@@ -91,11 +91,14 @@ class ServiceDefault:
     retry_sleep = 0.05
     backlog = 16
     recv = 1048576
+    max_frame = 33554432
 
 
 class ServiceCmd:
     ping = "ping"
     call = "call"
+    resources_list = "resources_list"
+    resources_read = "resources_read"
 
 
 class EnvValue:

@@ -172,16 +172,18 @@ class WinrmSession:
     def output(self, command_id: str | None, cursor: int, limit: int, raw_output: bool = False) -> dict:
         start_seq = 0
         cmd = None
+        end_bound = self.buf.seq
         if command_id:
             if command_id not in self.commands:
                 raise KeyError(Msg.unknown_command)
             cmd = self.commands[command_id]
             start_seq = cmd.start_seq
             if cmd.end_seq is not None:
+                end_bound = cmd.end_seq
                 first = max(cursor, start_seq, self.buf.start_cursor)
                 limit = min(limit, max(0, cmd.end_seq - first))
         text, nxt, truncated, buf_start = self.buf.read(cursor, limit, start_seq)
-        err = self.errors.get(command_id or "", "")
+        err = self.errors.get(command_id or "", "") if cursor <= start_seq else ""
         if not raw_output:
             text = OutputSanitizer.clean(text)
             err = OutputSanitizer.clean(err)
@@ -192,6 +194,7 @@ class WinrmSession:
             Field.output: text,
             Field.cursor: cursor,
             Field.next_cursor: nxt,
+            Field.has_more: nxt < end_bound,
             Field.truncated: truncated,
             Field.buffer_start_cursor: buf_start,
             Field.status: self.status.value,

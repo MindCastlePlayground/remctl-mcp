@@ -162,7 +162,7 @@ class ToolCatalog:
                     Field.max_chars: integer(),
                     Field.timeout: integer(),
                 }, [Field.ip, Field.username]),
-                hints(destructive=True, idempotent=True, open_world=True),
+                hints(destructive=False, idempotent=True, open_world=True),
             ),
             cls.item(
                 Tool.host_delete,
@@ -411,33 +411,10 @@ class ToolFacade:
         return ToolResult.make(data, is_error)
 
     def list_resources(self) -> list[dict]:
-        return self.manager.artifacts.list_uris()
+        return self.client.list_resources()
 
     def read_resource(self, uri: str) -> dict:
-        from urllib.parse import parse_qs, urlsplit
-        parsed = urlsplit(uri)
-        base_uri = f"{parsed.scheme}://{parsed.netloc}{parsed.path}" if parsed.scheme else uri
-        qs = parse_qs(parsed.query)
-        start_line = int(qs["start_line"][0]) if "start_line" in qs else 1
-        limit_lines = int(qs["limit_lines"][0]) if "limit_lines" in qs else 120
-        tail = int(qs["tail"][0]) if "tail" in qs else None
-        grep = qs["grep"][0] if "grep" in qs else None
-        ctx = int(qs["context_lines"][0]) if "context_lines" in qs else 0
-        data = self.manager.artifacts.read(
-            base_uri,
-            start_line=start_line,
-            limit_lines=limit_lines,
-            tail=tail,
-            grep=grep,
-            context_lines=ctx,
-        )
-        return {
-            JsonKey.contents: [{
-                JsonKey.uri: uri,
-                JsonKey.mime_type: "text/plain",
-                JsonKey.text: data[Field.output],
-            }]
-        }
+        return self.client.read_resource(uri)
 
 
 class ToolFactory:

@@ -269,12 +269,21 @@ class OutputArtifactStore:
             os.chmod(self.dir, 0o700)
         except OSError:
             pass
+        max_total = GovernanceConfig.artifact_max_bytes()
+        payload = text
+        if max_total > 0:
+            encoded = text.encode(Text.encoding, errors="replace")
+            if len(encoded) > max_total:
+                half = max(64, max_total // 2 - 64)
+                head = encoded[:half].decode(Text.encoding, errors="ignore")
+                tail = encoded[-half:].decode(Text.encoding, errors="ignore")
+                payload = f"{head}\n... [ARTIFACT CAPPED AT {max_total} BYTES] ...\n{tail}"
         oid = f"{OutputConst.id_prefix}{uuid.uuid4().hex[:16]}"
         path = self.dir / f"{oid}{OutputConst.ext}"
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
         fd = os.open(str(path), flags, 0o600)
         with os.fdopen(fd, "w", encoding=Text.encoding, errors="replace") as handle:
-            handle.write(text)
+            handle.write(payload)
         return oid, str(path), f"{OutputConst.uri_prefix}{oid}"
 
     def resolve(self, output_id: str) -> Path:
@@ -298,6 +307,11 @@ class OutputArtifactStore:
         context_lines: int = 0,
     ) -> dict:
         path = self.resolve(output_id)
+        try:
+            st = path.stat()
+            os.utime(path, (time.time(), st.st_mtime))
+        except OSError:
+            pass
         oid = path.stem
         raw = path.read_text(encoding=Text.encoding, errors="replace")
         total_bytes = len(raw.encode(Text.encoding, errors="replace"))
@@ -356,7 +370,7 @@ class OutputArtifactStore:
                 except OSError:
                     pass
                 continue
-            entries.append((st.st_mtime, st.st_size, path))
+            entries.append((st.st_atime, st.st_size, path))
         if max_total > 0:
             total = sum(size for _, size, _ in entries)
             if total > max_total:

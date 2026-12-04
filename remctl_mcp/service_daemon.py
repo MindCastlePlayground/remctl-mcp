@@ -49,13 +49,15 @@ class ServiceDaemon:
 
     def read(self, conn: socket.socket) -> dict:
         chunks = bytearray()
-        while len(chunks) < ServiceDefault.recv:
+        while len(chunks) <= ServiceDefault.max_frame:
             part = conn.recv(65536)
             if not part:
                 break
             chunks.extend(part)
             if b"\n" in part:
                 break
+        if len(chunks) > ServiceDefault.max_frame and b"\n" not in chunks:
+            raise ValueError(Msg.invalid_request)
         line = bytes(chunks).split(b"\n", 1)[0]
         if not line:
             raise ValueError(Msg.invalid_request)
@@ -74,6 +76,11 @@ class ServiceDaemon:
             if not isinstance(args, dict):
                 raise ValueError(Msg.invalid_request)
             return ServiceResponse.ok(self.service.call(name, args))
+        if cmd == ServiceCmd.resources_list:
+            return ServiceResponse.ok({JsonKey.resources: self.service.list_resources()})
+        if cmd == ServiceCmd.resources_read:
+            uri = str(req.get(JsonKey.uri, ""))
+            return ServiceResponse.ok(self.service.read_resource(uri))
         raise KeyError(Msg.service_bad_cmd)
 
     def write(self, conn: socket.socket, res: dict) -> None:

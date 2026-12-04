@@ -99,13 +99,15 @@ class ServiceWire:
     @staticmethod
     def read(sock: socket.socket) -> dict:
         chunks = bytearray()
-        while len(chunks) < ServiceDefault.recv:
+        while len(chunks) <= ServiceDefault.max_frame:
             part = sock.recv(65536)
             if not part:
                 break
             chunks.extend(part)
             if b"\n" in part:
                 break
+        if len(chunks) > ServiceDefault.max_frame and b"\n" not in chunks:
+            raise RuntimeError(f"{Msg.service_down}: response exceeds frame limit")
         line = bytes(chunks).split(b"\n", 1)[0]
         if not line:
             raise RuntimeError(Msg.service_down)
@@ -138,3 +140,17 @@ class ToolClient:
 
     def send(self, req: dict) -> dict:
         return ServiceWire.ask(self.cfg, req)
+
+    def list_resources(self) -> list[dict]:
+        self.proc.ready()
+        res = self.send({Field.command: ServiceCmd.resources_list})
+        if not res.get(Field.ok):
+            raise RuntimeError(str(res.get(Field.reason, Msg.service_down)))
+        return res[JsonKey.result].get(JsonKey.resources, [])
+
+    def read_resource(self, uri: str) -> dict:
+        self.proc.ready()
+        res = self.send({Field.command: ServiceCmd.resources_read, JsonKey.uri: uri})
+        if not res.get(Field.ok):
+            raise RuntimeError(str(res.get(Field.reason, Msg.service_down)))
+        return res[JsonKey.result]

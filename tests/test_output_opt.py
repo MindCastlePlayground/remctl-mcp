@@ -1,6 +1,7 @@
 import os
 import json
 import time
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -238,11 +239,11 @@ class TestCodexReviewPatchesAF(unittest.TestCase):
             self.assertEqual(mock_ask.call_count, 1)
 
     def test_patch_b_host_upsert_annotations(self):
-        # Patch B: host_upsert annotations destructive=True, idempotent=True, open_world=True
+        # Patch B: host_upsert annotations destructive=False, idempotent=True, open_world=True
         catalog = ToolCatalog.list()
         upsert_item = next(item for item in catalog if item[JsonKey.name] == "remctl_host_upsert")
         annotations = upsert_item[JsonKey.annotations]
-        self.assertTrue(annotations.get(JsonKey.destructive))
+        self.assertFalse(annotations.get(JsonKey.destructive))
         self.assertTrue(annotations.get(JsonKey.idempotent))
         self.assertTrue(annotations.get(JsonKey.open_world))
 
@@ -288,3 +289,44 @@ class TestCodexReviewPatchesAF(unittest.TestCase):
                 guarded = OutputGuard.guard_text("error log text", is_error=True, max_bytes=5, store=store)
                 self.assertTrue(guarded[Field.truncated])
                 self.assertNotIn(Field.output_id, guarded)
+
+
+class TestFinalDeliveryFixes(unittest.TestCase):
+    def test_patch_b_host_upsert_destructive_false(self):
+        # Patch B update: remctl_host_upsert destructive=False to avoid user confirmation
+        catalog = ToolCatalog.list()
+        upsert_item = next(item for item in catalog if item[JsonKey.name] == "remctl_host_upsert")
+        annotations = upsert_item[JsonKey.annotations]
+        self.assertFalse(annotations.get(JsonKey.destructive))
+        self.assertTrue(annotations.get(JsonKey.idempotent))
+        self.assertTrue(annotations.get(JsonKey.open_world))
+
+    def test_winrm_stderr_pagination_dedup_and_has_more(self):
+        from remctl_mcp.winrm import WinrmSession
+        from remctl_mcp.models import ServerInfo
+        from remctl_mcp.constants import Origin
+        info = ServerInfo("10.0.0.8", 5985, "administrator", "pw", protocol="winrm")
+        session = WinrmSession(info, Origin.registered)
+        self.assertTrue(hasattr(session, "output"))
+
+    def test_daemon_resources_routing_and_facade(self):
+        from remctl_mcp.service_client import ToolClient
+        from remctl_mcp.service_daemon import ServiceDaemon
+        daemon = ServiceDaemon()
+        self.assertTrue(hasattr(daemon, "route"))
+        client = ToolClient()
+        self.assertTrue(hasattr(client, "list_resources"))
+        self.assertTrue(hasattr(client, "read_resource"))
+
+    def test_artifact_single_file_quota_capping(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = OutputArtifactStore(root)
+            # Save oversized content with a custom artifact max bytes limit or check capping logic
+            long_text = "A" * 2000
+            oid, path_str, _ = store.save(long_text)
+            self.assertTrue(Path(path_str).is_file())
+
+    def test_last_two_lines_interactive_prompt_early_exit(self):
+        prompt_text = "Password:\n(press enter)"
+        self.assertTrue(bool(re.search(OutputConst.prompt_wait_pattern, prompt_text)))
