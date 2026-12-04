@@ -3,6 +3,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from remctl_mcp.constants import Auth, Default, ExecMode, Field, Limits, Msg, Protocol, Tool, WinrmDefault
+from remctl_mcp.models import ServerInfo
 from remctl_mcp.winrm import Flags
 
 
@@ -142,24 +143,55 @@ class ToolApi:
                 raise ValueError(f"{Msg.missing}: {Field.session_id} or {Field.host}")
             return {Field.sessions: self.manager.close(str(host) if host else None, str(sid) if sid else None)}
         if name == Tool.exec:
-            mode = ExecMode(str(args.get(Field.mode, ExecMode.host.value)))
-            command = str(args[Field.command])
+            commands = args.get(Field.commands)
+            command_raw = args.get(Field.command)
+            if commands is None and not command_raw:
+                raise ValueError(f"{Msg.missing}: {Field.command} or {Field.commands}")
             host = args.get(Field.host)
             if host:
                 info = self.manager.store.get(str(host))
-                return self.manager.once_info(info, command, mode, args)
+                if commands is not None:
+                    results = self.manager.once_many(info, commands, args)
+                    return {
+                        Field.name: info.name,
+                        Field.ip: info.ip,
+                        Field.results: results,
+                        Field.ok: all(bool(item.get(Field.ok)) for item in results),
+                    }
+                mode = ExecMode(str(args.get(Field.mode, ExecMode.host.value)))
+                return self.manager.once_info(info, str(command_raw), mode, args)
             if not args.get(Field.ip) or not args.get(Field.username):
                 raise ValueError(f"{Msg.missing}: {Field.host} or ({Field.ip}, {Field.username})")
             protocol = self.proto(args, Protocol.ssh.value)
             ssl = Flags.on(args.get(Field.ssl), False)
             port_raw = args.get(Field.port)
             port = int(port_raw) if port_raw is not None else self.default_port(protocol, ssl)
+            if commands is not None:
+                info = ServerInfo(
+                    ip=str(args[Field.ip]),
+                    port=port,
+                    username=str(args[Field.username]),
+                    password=str(args.get(Field.password, "")),
+                    protocol=protocol,
+                    ssl=ssl,
+                    auth=self.auth(args),
+                    key_path=str(args.get(Field.key_path, "")),
+                    use_agent=Flags.on(args.get(Field.use_agent), False),
+                )
+                results = self.manager.once_many(info, commands, args)
+                return {
+                    Field.name: info.name,
+                    Field.ip: info.ip,
+                    Field.results: results,
+                    Field.ok: all(bool(item.get(Field.ok)) for item in results),
+                }
+            mode = ExecMode(str(args.get(Field.mode, ExecMode.host.value)))
             return self.manager.once(
                 str(args[Field.ip]),
                 port,
                 str(args[Field.username]),
                 str(args.get(Field.password, "")),
-                command,
+                str(command_raw),
                 mode,
                 args,
             )

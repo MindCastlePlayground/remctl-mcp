@@ -8,9 +8,9 @@ import uuid
 import weakref
 from pathlib import Path
 
-from .constants import Auth, CommandStatus, Default, ExecMode, Field, Limits, Msg, Origin, Osc, Prompt, Protocol, Regex, ServiceEntry, ServiceFile, ServiceName, SessionStatus, Shell, Signal, Text, WinrmDefault
+from .constants import Auth, CommandStatus, Default, ExecMode, Field, Limits, Msg, Origin, Osc, OutputConst, Prompt, Protocol, Regex, ServiceEntry, ServiceFile, ServiceName, SessionStatus, Shell, Signal, Text, WinrmDefault
 from .drivers.ssh import AsyncSshDriver
-from .governance import GovernanceConfig, OutputRingBuffer, OutputSanitizer, SignalResolver
+from .governance import GovernanceConfig, OutputArtifactStore, OutputGuard, OutputRingBuffer, OutputSanitizer, SignalResolver
 from .log import LogFactory
 from .models import CommandInfo, HostKey, ServerInfo, SessionView
 from .service_host import ServiceHost, ServiceSpec
@@ -417,6 +417,7 @@ class SshSession:
 class SessionManager:
     def __init__(self, store, idle_ttl: float | None = None):
         self.store = store
+        self.artifacts = OutputArtifactStore(store.root)
         self.lock = threading.RLock()
         self.sessions: dict[str, SshSession] = {}
         self.idle_ttl = idle_ttl
@@ -533,9 +534,17 @@ class SessionManager:
             Field.ok: code == 0,
         }
 
+    @staticmethod
+    def _exec_timeout(opts: dict | None) -> float | None:
+        if not isinstance(opts, dict) or Field.timeout not in opts or opts[Field.timeout] is None:
+            return OutputConst.exec_timeout
+        val = float(opts[Field.timeout])
+        return None if val <= 0 else val
+
     def once_info(self, info: ServerInfo, command: str, mode: ExecMode, opts: dict) -> dict:
         if info.protocol == Protocol.winrm.value:
-            return WinrmOnce.run(info, command, opts)
+            res = WinrmOnce.run(info, command, opts)
+            return OutputGuard.guard_exec_result(res, opts, store=self.artifacts)
         session = SshSession(info, Origin.temporary)
         driver = AsyncSshDriver(info)
         driver.open_conn()
@@ -543,12 +552,13 @@ class SessionManager:
         session.status = SessionStatus.connected
         try:
             target = session.target(command, mode, opts)
-            out, err, code = driver.exec(target, timeout=Limits.transfer_timeout)
+            out, err, code = driver.exec(target, timeout=self._exec_timeout(opts))
             raw = Flags.on(opts.get(Field.raw_output), False)
             if not raw:
                 out = OutputSanitizer.clean(out)
                 err = OutputSanitizer.clean(err)
-            return self._exec_result(info, command, mode, out, err, code)
+            res = self._exec_result(info, command, mode, out, err, code)
+            return OutputGuard.guard_exec_result(res, opts, store=self.artifacts)
         finally:
             driver.close()
 
@@ -577,7 +587,7 @@ class SessionManager:
                 results.append(res)
                 if stop_on_error and not res.get(Field.ok):
                     break
-            return results
+            return OutputGuard.guard_batch(results, opts, store=self.artifacts)
         session = SshSession(info, Origin.temporary)
         driver = AsyncSshDriver(info)
         try:
@@ -600,7 +610,7 @@ class SessionManager:
             for index, (command, mode, item_opts) in enumerate(parsed):
                 try:
                     target = session.target(command, mode, item_opts)
-                    out, err, code = driver.exec(target, timeout=Limits.transfer_timeout)
+                    out, err, code = driver.exec(target, timeout=self._exec_timeout(item_opts))
                     raw = Flags.on(item_opts.get(Field.raw_output), False)
                     if not raw:
                         out = OutputSanitizer.clean(out)
@@ -621,7 +631,7 @@ class SessionManager:
                 results.append(res)
                 if stop_on_error and not res.get(Field.ok):
                     break
-            return results
+            return OutputGuard.guard_batch(results, opts, store=self.artifacts)
         finally:
             driver.close()
 

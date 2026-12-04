@@ -49,6 +49,10 @@ class Env:
     log_level = "REMCTL_MCP_LOG_LEVEL"
     idle_ttl = "REMCTL_MCP_SESSION_IDLE_TTL"
     max_output = "REMCTL_MCP_MAX_OUTPUT_BYTES"
+    context_profile = "REMCTL_MCP_CONTEXT_PROFILE"
+    inline_max_bytes = "REMCTL_MCP_INLINE_MAX_BYTES"
+    artifact_ttl = "REMCTL_MCP_ARTIFACT_TTL"
+    artifact_max_bytes = "REMCTL_MCP_ARTIFACT_MAX_BYTES"
     daemon = "REMCTL_MCP_DAEMON"
     pythonpath = "PYTHONPATH"
 
@@ -289,6 +293,21 @@ class Field:
     commands = "commands"
     results = "results"
     stop_on_error = "stop_on_error"
+    grep = "grep"
+    context_lines = "context_lines"
+    head = "head"
+    tail = "tail"
+    max_chars = "max_chars"
+    timeout = "timeout"
+    total_bytes = "total_bytes"
+    total_lines = "total_lines"
+    output_id = "output_id"
+    artifact_path = "artifact_path"
+    artifact_uri = "artifact_uri"
+    filtered = "filtered"
+    wait_ms = "wait_ms"
+    start_line = "start_line"
+    limit_lines = "limit_lines"
 
 
 class LiveEnv:
@@ -349,16 +368,16 @@ class Tool:
 
 
 class ToolDesc:
-    host_upsert = "Register or update a remote host (SSH or WinRM). Key is <ip> or <ip>#<tag>; pass rename_from to rename, or commands to execute right after upsert."
+    host_upsert = "Register or update a remote host (SSH or WinRM). Key is <ip> or <ip>#<tag>; pass rename_from to rename, or commands (each runs in an isolated exec subshell, not sharing cd/env) to execute right after upsert."
     host_delete = "Delete a registered host (ip or ip#tag) and close its active sessions."
     host_list = "List registered hosts without passwords; optionally filter by protocol or tag."
     session_open = "Open a persistent interactive session (SSH PTY or WinRM runspace) for a registered host. Include session_id in replies."
-    session_send = "Send command, raw REPL input, or control signal (mode=signal, e.g. SIGINT/CTRL_C/EOF) to a persistent session."
+    session_send = "Send command, raw REPL input, or control signal (mode=signal, e.g. SIGINT/CTRL_C/EOF) to a persistent session. Optional wait_ms returns output inline for fast host commands."
     session_send_many = "Send inputs to multiple persistent sessions concurrently."
-    session_read = "Read sanitized buffered output from a persistent session by cursor (set raw_output=true for raw ANSI)."
+    session_read = "Read sanitized buffered output from a persistent session by cursor, with optional tail/grep filtering (set raw_output=true for raw ANSI)."
     session_info = "Get status of a session (and optional command_id), or list sessions for a host (or all hosts)."
     session_close = "Close one session by session_id, or all sessions for a host."
-    exec = "Run one-shot command on a registered host or inline credentials (returns stdout, stderr, exit_code) without keeping a session."
+    exec = "Run one-shot command or batch commands (each in an isolated exec subshell, reusing one SSH connection) on a registered host or inline credentials, with optional grep/head/tail/max_chars/timeout."
     file_upload = "Upload a file with SHA-256 verification (AsyncSSH SFTP or WinRM by host protocol)."
     file_download = "Download a file with SHA-256 verification (AsyncSSH SFTP or WinRM by host protocol)."
 
@@ -486,6 +505,39 @@ class Signal:
         "SIGQUIT": ctrl_backslash,
         "QUIT": ctrl_backslash,
     }
+
+
+class ContextProfile:
+    compact = "compact"
+    standard = "standard"
+    full = "full"
+    default = compact
+    values = (compact, standard, full)
+
+
+class OutputConst:
+    dir = "outputs"
+    uri_prefix = "remctl://outputs/"
+    ext = ".log"
+    id_prefix = "out_"
+    compact_bytes = 6144
+    compact_lines = 120
+    compact_total_bytes = 12288
+    compact_read_limit = 6144
+    standard_bytes = 12288
+    standard_lines = 200
+    standard_total_bytes = 24576
+    standard_read_limit = 16384
+    head_lines = 15
+    tail_lines = 40
+    error_context = 4
+    min_item_bytes = 512
+    artifact_ttl = 86400.0
+    artifact_max_bytes = 209715200
+    exec_timeout = 60.0
+    error_pattern = r"(?i)\b(error|fatal|exception|traceback|panic|failed|permission denied|denied|segfault|oom|killed|caused by)\b"
+    prompt_wait_pattern = r"(?i)(password\s*:|passphrase\s*:|continue\?\s*\[[yn]/[yn]\]|\[[yn]/[yn]\]\s*:?\s*$|\(yes/no(?:/\[fingerprint\])?\)\??\s*$)"
+    compact_omit_empty = (Field.stderr, Field.reason, Field.tag, Field.key_path)
 
 
 class Limits:

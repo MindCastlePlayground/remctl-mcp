@@ -9,6 +9,7 @@ from .constants import (
     Field,
     JsonKey,
     Msg,
+    OutputConst,
     Protocol,
     RpcValue,
     ServiceEntry,
@@ -126,6 +127,12 @@ class ToolCatalog:
                 Field.pod: text(),
                 Field.shell: text(),
                 Field.raw_output: flag(False),
+                Field.grep: text("Regex or substring filter."),
+                Field.context_lines: integer(0),
+                Field.head: integer(),
+                Field.tail: integer(),
+                Field.max_chars: integer(),
+                Field.timeout: integer(),
             }, [Field.command]),
         ])
         cls._cache = [
@@ -147,6 +154,12 @@ class ToolCatalog:
                     Field.commands: Schemas.array(upsert_cmd_item),
                     Field.stop_on_error: flag(False),
                     Field.raw_output: flag(False),
+                    Field.grep: text("Regex or substring filter for command outputs."),
+                    Field.context_lines: integer(0),
+                    Field.head: integer(),
+                    Field.tail: integer(),
+                    Field.max_chars: integer(),
+                    Field.timeout: integer(),
                 }, [Field.ip, Field.username]),
                 hints(destructive=False, idempotent=True, open_world=True),
             ),
@@ -228,14 +241,22 @@ class ToolCatalog:
                     Field.protocol: choice(protos, Protocol.ssh.value),
                     Field.ssl: flag(False),
                     Field.auth: choice(Auth.values, Auth.ntlm),
-                    Field.command: text(),
+                    Field.command: text("Single command to execute."),
+                    Field.commands: Schemas.array(upsert_cmd_item),
+                    Field.stop_on_error: flag(False),
                     Field.mode: Schemas.mode(),
                     Field.container: text(),
                     Field.namespace: text(),
                     Field.pod: text(),
                     Field.shell: text(),
                     Field.raw_output: flag(False),
-                }, [Field.command]),
+                    Field.grep: text("Regex or substring filter."),
+                    Field.context_lines: integer(0),
+                    Field.head: integer(),
+                    Field.tail: integer(),
+                    Field.max_chars: integer(),
+                    Field.timeout: integer(),
+                }, []),
                 hints(destructive=True, open_world=True),
             ),
             cls.item(
@@ -279,9 +300,23 @@ class ToolCatalog:
 
 
 class ToolResult:
-    @staticmethod
-    def make(data: dict | list, is_error: bool) -> dict:
-        text = json.dumps(data, ensure_ascii=False, indent=2)
+    @classmethod
+    def _compact(cls, obj):
+        if isinstance(obj, list):
+            return [cls._compact(item) for item in obj]
+        if isinstance(obj, dict):
+            out = {}
+            for key, val in obj.items():
+                if key in OutputConst.compact_omit_empty and val == "":
+                    continue
+                out[key] = cls._compact(val)
+            return out
+        return obj
+
+    @classmethod
+    def make(cls, data: dict | list, is_error: bool) -> dict:
+        compact = cls._compact(data)
+        text = json.dumps(compact, ensure_ascii=False, separators=(",", ":"))
         return {
             JsonKey.content: [{JsonKey.type: RpcValue.text, JsonKey.text: text}],
             JsonKey.structured: data if isinstance(data, dict) else {JsonKey.items: data},

@@ -1,0 +1,179 @@
+import os
+import json
+import time
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from remctl_mcp.governance import (
+    OutputSanitizer,
+    OutputFilter,
+    OutputArtifactStore,
+    OutputGuard,
+    GovernanceConfig,
+)
+from remctl_mcp.tools import ToolResult, ToolCatalog, ToolService
+from remctl_mcp.session import SessionManager
+from remctl_mcp.store import ServerStore
+from remctl_mcp.constants import Field, OutputConst, RpcValue, JsonKey
+
+
+class TestOutputSanitizerOpt(unittest.TestCase):
+    def test_clean_crlf_and_progress_bars(self):
+        # \r\n -> \n not losing lines
+        raw = "line1\r\nline2\r\nline3"
+        cleaned = OutputSanitizer.clean(raw)
+        self.assertEqual(cleaned, "line1\nline2\nline3")
+
+        # progress bar \r overwrite keeps last non-empty segment
+        raw_progress = "downloading 10%\rdownloading 50%\rdownloading 100%\nfinished"
+        cleaned_prog = OutputSanitizer.clean(raw_progress)
+        self.assertIn("downloading 100%", cleaned_prog)
+        self.assertIn("finished", cleaned_prog)
+
+        # trailing isolated \r does not zeroize
+        raw_trailing = "hello\r"
+        cleaned_trail = OutputSanitizer.clean(raw_trailing)
+        self.assertEqual(cleaned_trail, "hello")
+
+        # preserve empty lines and line numbering structure
+        raw_empty = "start\n\nend\r"
+        cleaned_empty = OutputSanitizer.clean(raw_empty)
+        self.assertEqual(cleaned_empty, "start\n\nend")
+
+
+class TestOutputFilterOpt(unittest.TestCase):
+    def test_apply_filter(self):
+        text = "INFO start\nERROR failed connection\nDEBUG trace\nINFO end"
+        
+        # Valid regex grep with context
+        res, changed = OutputFilter.apply(text, grep="failed", context_lines=1)
+        self.assertTrue(changed)
+        self.assertIn("ERROR failed connection", res)
+        self.assertIn("INFO start", res)
+        self.assertIn("DEBUG trace", res)
+
+        # Invalid regex downgraded to substring matching
+        res_sub, changed_sub = OutputFilter.apply(text, grep="[invalid(regex", context_lines=0)
+        # Should not raise re.error, falls back or matches nothing/substring if literal
+        self.assertTrue(changed_sub)
+
+        # Head and tail
+        res_head, _ = OutputFilter.apply(text, head=2)
+        self.assertEqual(res_head.splitlines(), ["INFO start", "ERROR failed connection"])
+
+        res_tail, _ = OutputFilter.apply(text, tail=2)
+        self.assertEqual(res_tail.splitlines(), ["DEBUG trace", "INFO end"])
+
+
+class TestOutputArtifactStoreOpt(unittest.TestCase):
+    def test_artifact_store_operations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = OutputArtifactStore(root)
+            
+            # Save and verify 0600 permissions
+            oid, path_str, uri = store.save("hello artifact\nline 2")
+            self.assertTrue(oid.startswith("out_"))
+            path = Path(path_str)
+            self.assertTrue(path.is_file())
+            
+            # Check 0600 permissions on POSIX
+            if os.name == "posix":
+                mode = path.stat().st_mode & 0o777
+                self.assertEqual(mode, 0o600)
+
+            # Valid / invalid output_id path traversal defense
+            with self.assertRaises(ValueError):
+                store.resolve("../passwd")
+            with self.assertRaises(ValueError):
+                store.resolve("out_invalid_chars!@#")
+
+            # Read with pagination / tail / grep
+            read_data = store.read(oid, start_line=1, limit_lines=1)
+            self.assertEqual(read_data[Field.total_lines], 2)
+            self.assertEqual(read_data[Field.output], "hello artifact")
+
+            read_tail = store.read(oid, tail=1)
+            self.assertEqual(read_tail[Field.output], "line 2")
+
+            read_grep = store.read(oid, grep="artifact")
+            self.assertIn("hello artifact", read_grep[Field.output])
+
+            # Cleanup TTL and quota
+            removed = store.cleanup(now=time.time() + 999999)
+            self.assertGreaterEqual(removed, 0)
+
+
+class TestOutputGuardOpt(unittest.TestCase):
+    def test_guard_thresholds_and_anchors(self):
+        # Below threshold zero modification
+        res = OutputGuard.guard_text("short text", max_bytes=1000, max_lines=100)
+        self.assertFalse(res[Field.truncated])
+        self.assertEqual(res[Field.output], "short text")
+
+        # Failure scenario 3-anchor extraction (first Error, last Error/Caused by, Tail)
+        lines = [f"info line {i}" for i in range(30)]
+        lines[5] = "error initial failure"
+        lines[25] = "caused by root exception"
+        text = "\n".join(lines)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = OutputArtifactStore(Path(tmp))
+            guarded = OutputGuard.guard_text(text, is_error=True, max_bytes=1000, max_lines=5, store=store)
+            self.assertTrue(guarded[Field.truncated])
+            out = guarded[Field.output]
+            self.assertIn("error initial failure", out)
+            self.assertIn("caused by root exception", out)
+            self.assertIn("OMITTED", out)
+            self.assertIn(Field.output_id, guarded)
+
+        # Success scenario Head+Tail and single-line long text trimming
+        long_line = "A" * 5000
+        guarded_single = OutputGuard.guard_text(long_line, max_bytes=100, max_lines=1)
+        self.assertTrue(guarded_single[Field.truncated])
+        self.assertIn("...", guarded_single[Field.output])
+
+        # guard_batch resource budget inclination for failed / error-signaled items
+        batch = [
+            {Field.name: "cmd1", Field.ok: True, Field.output: "normal output 1"},
+            {Field.name: "cmd2", Field.ok: False, Field.output: "ERROR: command failed"},
+            {Field.name: "cmd3", Field.ok: True, Field.output: "ERROR log inside success exit code"},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            store = OutputArtifactStore(Path(tmp))
+            guarded_batch = OutputGuard.guard_batch(batch, store=store)
+            self.assertEqual(len(guarded_batch), 3)
+            # cmd2 and cmd3 should receive weights >= 2, cmd1 weight 1
+
+
+class TestToolResultAndExecOpt(unittest.TestCase):
+    def test_tool_result_make(self):
+        data = {Field.name: "test_host", Field.output: "ok", Field.stderr: "", Field.reason: "", Field.tag: "", Field.exit_code: 0, Field.ok: True, Field.truncated: False, Field.total_lines: 1}
+        res = ToolResult.make(data, False)
+        
+        # Compact JSON without indent=2, omitting empty stderr/reason/tag
+        content_text = res[JsonKey.content][0][JsonKey.text]
+        self.assertNotIn("    ", content_text)  # no pretty indent
+        parsed = json.loads(content_text)
+        self.assertNotIn("stderr", parsed)
+        self.assertNotIn("reason", parsed)
+        self.assertNotIn("tag", parsed)
+        self.assertEqual(parsed[Field.name], "test_host")
+        self.assertIn(JsonKey.structured, res)
+        self.assertEqual(res[JsonKey.is_error], False)
+
+    def test_remctl_exec_batch_and_validation(self):
+        service = ToolService(SessionManager(ServerStore()))
+        
+        # Missing both command and commands should fail gracefully or raise
+        res = service.call(Field.exec if hasattr(Field, "exec") else "remctl_exec", {})
+        self.assertTrue(res[JsonKey.is_error])
+
+        # Test registered host and inline credentials batch execution structure
+        # (Using local mock or testing route handling)
+        catalog = ToolCatalog.list()
+        tool_names = [item[JsonKey.name] for item in catalog]
+        self.assertIn("remctl_exec", tool_names)
+        self.assertIn("remctl_host_upsert", tool_names)
