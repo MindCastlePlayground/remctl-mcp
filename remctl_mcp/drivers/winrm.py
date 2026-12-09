@@ -39,8 +39,9 @@ class PypsrpLink(ProtocolDriver):
         )
         self.dead = False
         self.log.info(
-            "winrm open ip=%s port=%s user=%s ssl=%s",
+            "winrm open ip=%s port=%s user=%s ssl=%s config=%s",
             self.info.ip, self.info.port, self.info.username, self.info.ssl,
+            self.info.configuration_name or "default",
         )
 
     def close(self) -> None:
@@ -63,7 +64,10 @@ class PypsrpLink(ProtocolDriver):
         if self.pool is None:
             from pypsrp.powershell import RunspacePool
 
-            self.pool = RunspacePool(self.client.wsman)
+            kwargs = {}
+            if self.info.configuration_name:
+                kwargs["configuration_name"] = self.info.configuration_name
+            self.pool = RunspacePool(self.client.wsman, **kwargs)
             self.pool.open()
 
     def run_ps(self, script: str) -> tuple[str, str, int]:

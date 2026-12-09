@@ -544,20 +544,27 @@ class SessionManager:
 
     def reg(self, ip: str, port: int, username: str, password: str,
             protocol: str = Protocol.ssh.value, ssl: bool = False, auth: str = Auth.ntlm,
-            key_path: str = "", use_agent: bool = False, tag: str = "") -> dict:
-        return self.store.reg(ip, port, username, password, protocol, ssl, auth, key_path, use_agent, tag)
+            key_path: str = "", use_agent: bool = False, tag: str = "",
+            configuration_name: str = "") -> dict:
+        return self.store.reg(
+            ip, port, username, password, protocol, ssl, auth, key_path, use_agent, tag, configuration_name,
+        )
 
     def upd(self, old_ip: str, ip: str, port: int, username: str, password: str,
             protocol: str | None = None, ssl: bool | None = None, auth: str | None = None,
-            key_path: str | None = None, use_agent: bool | None = None, tag: str | None = None) -> dict:
-        return self.store.upd(old_ip, ip, port, username, password, protocol, ssl, auth, key_path, use_agent, tag)
+            key_path: str | None = None, use_agent: bool | None = None, tag: str | None = None,
+            configuration_name: str | None = None) -> dict:
+        return self.store.upd(
+            old_ip, ip, port, username, password, protocol, ssl, auth, key_path, use_agent, tag, configuration_name,
+        )
 
     def upsert(self, ip: str, port: int, username: str, password: str = "",
                protocol: str = Protocol.ssh.value, ssl: bool = False, auth: str = Auth.ntlm,
                key_path: str = "", use_agent: bool = False, tag: str = "",
-               rename_from: str | None = None) -> dict:
+               rename_from: str | None = None, configuration_name: str | None = None) -> dict:
         return self.store.upsert(
-            ip, port, username, password, protocol, ssl, auth, key_path, use_agent, tag, rename_from,
+            ip, port, username, password, protocol, ssl, auth, key_path, use_agent, tag,
+            rename_from, configuration_name,
         )
 
     def delete(self, ip: str) -> dict:
@@ -738,6 +745,7 @@ class SessionManager:
             auth=str(opts.get(Field.auth, Auth.ntlm)),
             key_path=str(opts.get(Field.key_path, "")),
             use_agent=Flags.on(opts.get(Field.use_agent), False),
+            configuration_name=str(opts.get(Field.configuration_name, "")),
         )
         return self.once_info(info, command, mode, opts)
 

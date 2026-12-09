@@ -76,7 +76,8 @@ class ServerStore:
 
     def reg(self, ip: str, port: int, username: str, password: str,
             protocol: str = Protocol.ssh.value, ssl: bool = False, auth: str = Auth.ntlm,
-            key_path: str = "", use_agent: bool = False, tag: str = "") -> dict:
+            key_path: str = "", use_agent: bool = False, tag: str = "",
+            configuration_name: str = "") -> dict:
         with self.lock:
             self.sync()
             name, clean_ip, clean_tag = HostKey.split(ip, tag)
@@ -85,14 +86,16 @@ class ServerStore:
             self.items[name] = ServerInfo(
                 ip=clean_ip, port=port, username=username, password=password,
                 protocol=protocol, ssl=ssl, auth=auth,
-                key_path=key_path, use_agent=use_agent, tag=clean_tag, name=name,
+                key_path=key_path, use_agent=use_agent,
+                configuration_name=configuration_name, tag=clean_tag, name=name,
             )
             self.save()
             return self.items[name].public()
 
     def upd(self, old_ip: str, ip: str, port: int, username: str, password: str,
             protocol: str | None = None, ssl: bool | None = None, auth: str | None = None,
-            key_path: str | None = None, use_agent: bool | None = None, tag: str | None = None) -> dict:
+            key_path: str | None = None, use_agent: bool | None = None, tag: str | None = None,
+            configuration_name: str | None = None) -> dict:
         with self.lock:
             self.sync()
             old_key = self._resolve_key(old_ip)
@@ -116,6 +119,7 @@ class ServerStore:
                 auth=old.auth if auth is None else auth,
                 key_path=old.key_path if key_path is None else key_path,
                 use_agent=old.use_agent if use_agent is None else use_agent,
+                configuration_name=old.configuration_name if configuration_name is None else configuration_name,
                 tag=new_tag, name=new_name,
             )
             self.save()
@@ -158,7 +162,7 @@ class ServerStore:
     def upsert(self, ip: str, port: int, username: str, password: str = "",
                protocol: str = Protocol.ssh.value, ssl: bool = False, auth: str = Auth.ntlm,
                key_path: str = "", use_agent: bool = False, tag: str = "",
-               rename_from: str | None = None) -> dict:
+               rename_from: str | None = None, configuration_name: str | None = None) -> dict:
         with self.lock:
             self.sync()
             name, _, _ = HostKey.split(ip, tag)
@@ -167,15 +171,18 @@ class ServerStore:
                     rename_from, ip, port, username, password,
                     protocol=protocol, ssl=ssl, auth=auth,
                     key_path=key_path, use_agent=use_agent, tag=tag,
+                    configuration_name=configuration_name,
                 )
             if name in self.items:
                 return self.upd(
                     name, ip, port, username, password,
                     protocol=protocol, ssl=ssl, auth=auth,
                     key_path=key_path, use_agent=use_agent, tag=tag,
+                    configuration_name=configuration_name,
                 )
             return self.reg(
                 ip, port, username, password,
                 protocol=protocol, ssl=ssl, auth=auth,
                 key_path=key_path, use_agent=use_agent, tag=tag,
+                configuration_name=configuration_name or "",
             )

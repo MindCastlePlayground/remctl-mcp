@@ -1,16 +1,20 @@
 import hashlib
+import json
 import os
+import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 
-from remctl_mcp.constants import CommandStatus, ExecMode, Field, Origin, Protocol, Tool
+from remctl_mcp.constants import CommandStatus, ExecMode, Field, Origin, Protocol, Tool, WinrmPriv
+from remctl_mcp.drivers.winrm import PypsrpLink
 from remctl_mcp.models import CommandInfo, ServerInfo
 from remctl_mcp.session import SessionManager, SshSession
 from remctl_mcp.store import ServerStore
 from remctl_mcp.tool_service import ToolApi
 from remctl_mcp.tools import ToolCatalog
-from remctl_mcp.winrm import WinrmSession, WinrmTransfer
+from remctl_mcp.winrm import WinrmElevate, WinrmOnce, WinrmPrivilege, WinrmSession, WinrmTransfer
 
 
 class MemLink:
@@ -179,6 +183,187 @@ class WinrmBehavior(unittest.TestCase):
         data = session.send("whoami", ExecMode.host, {Field.shell: "cmd"})
         self.assertEqual(data[Field.output], "cmd-ok")
         self.assertTrue(link.scripts[-1].startswith("cmd:"))
+
+    def test_catalog_keeps_12_tools_with_winrm_privilege_params(self):
+        ToolCatalog._cache = None
+        ToolCatalog._schemas = None
+        items = ToolCatalog.list()
+        self.assertEqual(len(items), 12)
+        upsert_props = ToolCatalog.schema(Tool.host_upsert)["properties"]
+        exec_props = ToolCatalog.schema(Tool.exec)["properties"]
+        send_props = ToolCatalog.schema(Tool.session_send)["properties"]
+        self.assertIn(Field.configuration_name, upsert_props)
+        self.assertIn(Field.configuration_name, exec_props)
+        for props in (upsert_props, exec_props, send_props):
+            self.assertIn(Field.elevate, props)
+            self.assertIn(Field.elevate_user, props)
+            self.assertIn(Field.elevate_password, props)
+
+    def test_configuration_name_persists_and_passes_to_runspace_pool(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ServerStore(Path(tmp))
+            store.upsert(
+                "10.0.0.9", 5985, "ops", "pw",
+                protocol=Protocol.winrm.value, configuration_name="ElevatedPS",
+            )
+            reloaded = ServerStore(Path(tmp))
+            info = reloaded.get("10.0.0.9")
+            self.assertEqual(info.configuration_name, "ElevatedPS")
+            self.assertEqual(info.public()[Field.configuration_name], "ElevatedPS")
+            reloaded.upd("10.0.0.9", "10.0.0.9", 5985, "ops", "pw2")
+            self.assertEqual(reloaded.get("10.0.0.9").configuration_name, "ElevatedPS")
+
+        captured = {}
+
+        class FakePool:
+            def __init__(self, wsman, **kwargs):
+                captured["wsman"] = wsman
+                captured["kwargs"] = kwargs
+                self.opened = False
+
+            def open(self):
+                self.opened = True
+
+        fake_mod = types.ModuleType("pypsrp.powershell")
+        fake_mod.RunspacePool = FakePool
+        fake_pkg = types.ModuleType("pypsrp")
+        fake_pkg.powershell = fake_mod
+        old_pkg = sys.modules.get("pypsrp")
+        old_mod = sys.modules.get("pypsrp.powershell")
+        sys.modules["pypsrp"] = fake_pkg
+        sys.modules["pypsrp.powershell"] = fake_mod
+        try:
+            info = ServerInfo(
+                "10.0.0.9", 5985, "ops", "pw",
+                protocol=Protocol.winrm.value, configuration_name="ElevatedPS",
+            )
+            link = PypsrpLink(info)
+            link.client = types.SimpleNamespace(wsman="WSMAN")
+            link.ensure()
+            self.assertEqual(captured["kwargs"], {"configuration_name": "ElevatedPS"})
+            self.assertTrue(link.pool.opened)
+        finally:
+            if old_pkg is None:
+                sys.modules.pop("pypsrp", None)
+            else:
+                sys.modules["pypsrp"] = old_pkg
+            if old_mod is None:
+                sys.modules.pop("pypsrp.powershell", None)
+            else:
+                sys.modules["pypsrp.powershell"] = old_mod
+
+    def test_elevate_exec_and_session_send_success_and_no_password_leak(self):
+        class ElevLink(MemLink):
+            def run_ps(self, script):
+                self.scripts.append(script)
+                out = "\n".join([
+                    WinrmPriv.out_begin,
+                    "elevated-ok",
+                    WinrmPriv.out_end,
+                    WinrmPriv.err_begin,
+                    "",
+                    WinrmPriv.err_end,
+                    f"{WinrmPriv.code_prefix}0",
+                ])
+                return out, "", 0
+
+        info = ServerInfo("10.0.0.8", 5985, "admin", "TopSecret!123", Protocol.winrm.value)
+        link = ElevLink()
+        res = WinrmOnce.run(info, "Restart-Service Spooler", {Field.elevate: True}, link=link)
+        self.assertTrue(res[Field.ok])
+        self.assertEqual(res[Field.output], "elevated-ok")
+        self.assertEqual(res[Field.exit_code], 0)
+        self.assertNotIn(Field.hint, res)
+        self.assertIn("Register-ScheduledTask", link.scripts[-1])
+        self.assertIn("-RunLevel Highest", link.scripts[-1])
+
+        sys_link = ElevLink()
+        session = WinrmSession(info, Origin.registered, sys_link)
+        session.conn()
+        sent = session.send(
+            "whoami", ExecMode.host,
+            {Field.shell: "cmd", Field.elevate: True, Field.elevate_user: "SYSTEM"},
+        )
+        self.assertTrue(sent[Field.ok])
+        self.assertEqual(sent[Field.output], "elevated-ok")
+        self.assertIn("NT AUTHORITY\\SYSTEM", sys_link.scripts[-1])
+        self.assertEqual(session.commands[sent[Field.command_id]].sent, "whoami")
+
+    def test_elevate_failure_diagnoses_uac_filtered_and_non_admin(self):
+        info = ServerInfo("10.0.0.8", 5985, "localadmin", "pw", Protocol.winrm.value)
+
+        class DiagLink(MemLink):
+            def __init__(self, probe):
+                super().__init__()
+                self.probe = probe
+
+            def run_ps(self, script):
+                self.scripts.append(script)
+                out = "\n".join([
+                    WinrmPriv.diag_begin,
+                    json.dumps(self.probe),
+                    WinrmPriv.diag_end,
+                    WinrmPriv.err_begin,
+                    "Access is denied.",
+                    WinrmPriv.err_end,
+                    f"{WinrmPriv.code_prefix}1",
+                ])
+                return out, "", 0
+
+        uac_res = WinrmOnce.run(
+            info, "Restart-Service Spooler", {Field.elevate: True},
+            link=DiagLink({
+                WinrmPriv.key_user: "WIN\\localadmin",
+                WinrmPriv.key_is_admin: False,
+                WinrmPriv.key_in_admin_group: True,
+                WinrmPriv.key_integrity: "Medium",
+                WinrmPriv.key_uac_policy: 0,
+            }),
+        )
+        self.assertFalse(uac_res[Field.ok])
+        self.assertIn("LocalAccountTokenFilterPolicy", uac_res[Field.hint])
+        self.assertIn("integrity=Medium", uac_res[Field.hint])
+
+        non_admin_res = WinrmOnce.run(
+            info, "Restart-Service Spooler", {Field.elevate: True},
+            link=DiagLink({
+                WinrmPriv.key_user: "WIN\\stduser",
+                WinrmPriv.key_is_admin: False,
+                WinrmPriv.key_in_admin_group: False,
+                WinrmPriv.key_integrity: "Medium",
+                WinrmPriv.key_uac_policy: None,
+            }),
+        )
+        self.assertFalse(non_admin_res[Field.ok])
+        self.assertIn("Register-PSSessionConfiguration", non_admin_res[Field.hint])
+        self.assertIn("configuration_name", non_admin_res[Field.hint])
+
+    def test_access_denied_connect_and_non_elevated_exec_attach_hints(self):
+        info = ServerInfo("10.0.0.8", 5985, "localadmin", "pw", Protocol.winrm.value)
+
+        class DenyOpenLink(MemLink):
+            def open(self):
+                raise RuntimeError("401 Unauthorized: Access is denied")
+
+        session = WinrmSession(info, Origin.temporary, DenyOpenLink())
+        with self.assertRaises(RuntimeError) as ctx:
+            session.conn()
+        self.assertIn("LocalAccountTokenFilterPolicy", str(ctx.exception))
+
+        class DenyExecLink(MemLink):
+            def run_ps(self, script):
+                return "", "Start-Service : Access is denied (0x80070005)", 1
+
+        res = WinrmOnce.run(info, "Start-Service Spooler", {}, link=DenyExecLink())
+        self.assertFalse(res[Field.ok])
+        self.assertIn("elevate=true", res[Field.hint])
+
+    def test_elevate_script_powershell_syntax_is_valid(self):
+        ps_script = WinrmElevate.build_script("Get-Service | Select-Object -First 1", "powershell", "admin", "p'w$1", 30)
+        cmd_script = WinrmElevate.build_script("whoami /groups", "cmd", "SYSTEM", "", 30)
+        self.assertIn("Register-ScheduledTask", ps_script)
+        self.assertIn("NT AUTHORITY\\SYSTEM", cmd_script)
+        self.assertIn("'p''w$1'", ps_script)
 
 
 class LiveSsh(unittest.TestCase):

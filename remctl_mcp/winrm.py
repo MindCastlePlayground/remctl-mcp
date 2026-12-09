@@ -1,4 +1,6 @@
+import base64
 import hashlib
+import json
 import os
 import re
 import time
@@ -12,6 +14,7 @@ from .constants import (
     Origin,
     SessionStatus,
     WinrmDefault,
+    WinrmPriv,
     WinrmShell,
 )
 from .drivers.winrm import PypsrpLink
@@ -61,6 +64,245 @@ class HashText:
         return digest.hexdigest()
 
 
+class WinrmPrivilege:
+    denied_re = re.compile(WinrmPriv.access_denied_pattern)
+
+    @classmethod
+    def is_access_denied(cls, text: str) -> bool:
+        return bool(cls.denied_re.search(text or ""))
+
+    @classmethod
+    def connect_hint(cls, err_text: str, info: ServerInfo) -> str:
+        if not cls.is_access_denied(err_text):
+            return ""
+        extra = f" (configuration_name={info.configuration_name})" if info.configuration_name else ""
+        return f"{WinrmPriv.hint_connect_denied}{extra}"
+
+    @classmethod
+    def exec_hint(cls, out: str, err: str, info: ServerInfo, elevated: bool = False) -> str:
+        del info
+        if not cls.is_access_denied(f"{out}\n{err}"):
+            return ""
+        return WinrmPriv.hint_elevate_failed if elevated else WinrmPriv.hint_exec_denied
+
+    @staticmethod
+    def _extract_block(text: str, begin: str, end: str) -> tuple[str, str | None]:
+        start = text.find(begin)
+        if start < 0:
+            return text, None
+        finish = text.find(end, start + len(begin))
+        if finish < 0:
+            return text, None
+        inner = text[start + len(begin):finish].strip("\r\n")
+        rest = (text[:start] + text[finish + len(end):]).strip("\r\n")
+        return rest, inner
+
+    @classmethod
+    def parse_probe(cls, text: str) -> tuple[str, dict | None]:
+        rest, raw = cls._extract_block(text, WinrmPriv.diag_begin, WinrmPriv.diag_end)
+        if raw is None:
+            return text, None
+        try:
+            data = json.loads(raw)
+            return rest, data if isinstance(data, dict) else None
+        except Exception:
+            return rest, None
+
+    @staticmethod
+    def probe_hint(probe: dict, info: ServerInfo) -> str:
+        user = probe.get(WinrmPriv.key_user) or info.username
+        is_admin = bool(probe.get(WinrmPriv.key_is_admin))
+        in_group = bool(probe.get(WinrmPriv.key_in_admin_group))
+        integrity = probe.get(WinrmPriv.key_integrity) or "unknown"
+        policy = probe.get(WinrmPriv.key_uac_policy)
+        summary = (
+            f"[winrm_diag user={user} integrity={integrity} "
+            f"is_admin={is_admin} in_admin_group={in_group} uac_policy={policy}] "
+        )
+        if in_group and not is_admin:
+            return summary + WinrmPriv.hint_uac_filtered
+        if not in_group and not is_admin:
+            return summary + WinrmPriv.hint_non_admin
+        return summary + WinrmPriv.hint_elevate_failed
+
+
+class WinrmElevate:
+    @staticmethod
+    def enabled(opts: dict | None) -> bool:
+        return isinstance(opts, dict) and Flags.on(opts.get(Field.elevate), False)
+
+    @staticmethod
+    def timeout(opts: dict | None) -> int:
+        if not isinstance(opts, dict) or opts.get(Field.timeout) is None:
+            return WinrmDefault.elevate_timeout
+        val = int(opts[Field.timeout])
+        return val if val > 0 else WinrmDefault.elevate_timeout
+
+    @staticmethod
+    def build_script(command: str, shell: str, user: str, password: str, timeout: int) -> str:
+        token = uuid.uuid4().hex[:12]
+        payload_b64 = base64.b64encode(command.encode("utf-8")).decode("ascii")
+        is_system = user.strip().lower() in WinrmDefault.system_accounts
+        q_user = Ps.quote(user)
+        q_pass = Ps.quote(password)
+        q_shell = Ps.quote(shell)
+        lines = [
+            "$ErrorActionPreference = 'Stop'",
+            f"$task = 'remctl_elev_{token}'",
+            f"$dir = Join-Path $env:TEMP 'remctl_elev_{token}'",
+            "$outFile = Join-Path $dir 'out.txt'",
+            "$errFile = Join-Path $dir 'err.txt'",
+            "$codeFile = Join-Path $dir 'code.txt'",
+            f"$payloadB64 = '{payload_b64}'",
+            f"$shellKind = {q_shell}",
+            f"$timeoutSec = {int(timeout)}",
+            "$utf8NoBom = New-Object System.Text.UTF8Encoding($false)",
+            "New-Item -ItemType Directory -Force -Path $dir | Out-Null",
+            "try {",
+            "  $rawCmd = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($payloadB64))",
+            "  if ($shellKind -eq 'cmd') {",
+            "    $payloadFile = Join-Path $dir 'run.cmd'",
+            "    $wrapFile = Join-Path $dir 'wrap.cmd'",
+            "    [System.IO.File]::WriteAllText($payloadFile, $rawCmd, $utf8NoBom)",
+            "    $wrapBody = \"@echo off`r`ncall `\"$payloadFile`\" 1>`\"$outFile`\" 2>`\"$errFile`\"`r`necho %ERRORLEVEL% >`\"$codeFile`\"`r`n\"",
+            "    [System.IO.File]::WriteAllText($wrapFile, $wrapBody, $utf8NoBom)",
+            "    $action = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument \"/d /c `\"$wrapFile`\"\"",
+            "  } else {",
+            "    $payloadFile = Join-Path $dir 'run.ps1'",
+            "    $wrapFile = Join-Path $dir 'wrap.ps1'",
+            "    [System.IO.File]::WriteAllText($payloadFile, $rawCmd, $utf8NoBom)",
+            "    $wrapLines = @(",
+            "      '$ErrorActionPreference = ''Continue'''",
+            "      ('$out = ' + \"'\" + $outFile.Replace(\"'\", \"''\") + \"'\")",
+            "      ('$err = ' + \"'\" + $errFile.Replace(\"'\", \"''\") + \"'\")",
+            "      ('$code = ' + \"'\" + $codeFile.Replace(\"'\", \"''\") + \"'\")",
+            "      ('$script = ' + \"'\" + $payloadFile.Replace(\"'\", \"''\") + \"'\")",
+            "      'try {'",
+            "      '  & $script 1> $out 2> $err'",
+            "      '  $rc = if ($LASTEXITCODE -is [int] -and $LASTEXITCODE -ne 0) { $LASTEXITCODE } elseif (-not $?) { 1 } else { 0 }'",
+            "      '} catch {'",
+            "      '  ($_ | Out-String) | Out-File -LiteralPath $err -Encoding utf8 -Append'",
+            "      '  $rc = 1'",
+            "      '}'",
+            "      '[System.IO.File]::WriteAllText($code, [string]$rc)'",
+            "    )",
+            "    [System.IO.File]::WriteAllText($wrapFile, ($wrapLines -join \"`r`n\"), $utf8NoBom)",
+            "    $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument \"-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `\"$wrapFile`\"\"",
+            "  }",
+        ]
+        if is_system:
+            lines.extend([
+                "  $principal = New-ScheduledTaskPrincipal -UserId 'NT AUTHORITY\\SYSTEM' -LogonType ServiceAccount -RunLevel Highest",
+                "  Register-ScheduledTask -TaskName $task -Action $action -Principal $principal -Force | Out-Null",
+            ])
+        else:
+            lines.extend([
+                f"  $ru = {q_user}",
+                f"  $rp = {q_pass}",
+                "  Register-ScheduledTask -TaskName $task -Action $action -User $ru -Password $rp -RunLevel Highest -Force | Out-Null",
+            ])
+        lines.extend([
+            "  Start-ScheduledTask -TaskName $task",
+            "  $deadline = (Get-Date).AddSeconds($timeoutSec)",
+            "  $timedOut = $false",
+            "  while ((Get-Date) -lt $deadline) {",
+            "    $st = (Get-ScheduledTask -TaskName $task).State",
+            "    if ($st -ne 'Running' -and $st -ne 'Queued') { break }",
+            "    if (Test-Path -LiteralPath $codeFile) { break }",
+            "    Start-Sleep -Milliseconds 200",
+            "  }",
+            "  if (-not (Test-Path -LiteralPath $codeFile)) {",
+            "    $st = (Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue).State",
+            "    if ($st -eq 'Running') {",
+            "      Stop-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue",
+            "      $timedOut = $true",
+            "    }",
+            "  }",
+            "  $o = if (Test-Path -LiteralPath $outFile) { [System.IO.File]::ReadAllText($outFile) } else { '' }",
+            "  $e = if (Test-Path -LiteralPath $errFile) { [System.IO.File]::ReadAllText($errFile) } else { '' }",
+            "  if ($timedOut) {",
+            "    $c = '124'",
+            "    $e = ($e + \"`nElevated task timed out after ${timeoutSec}s\").Trim()",
+            "  } elseif (Test-Path -LiteralPath $codeFile) {",
+            "    $c = ([System.IO.File]::ReadAllText($codeFile)).Trim()",
+            "  } else {",
+            "    $info = Get-ScheduledTaskInfo -TaskName $task -ErrorAction SilentlyContinue",
+            "    $c = if ($info) { [string]$info.LastTaskResult } else { '1' }",
+            "  }",
+            f"  Write-Output '{WinrmPriv.out_begin}'",
+            "  Write-Output $o",
+            f"  Write-Output '{WinrmPriv.out_end}'",
+            f"  Write-Output '{WinrmPriv.err_begin}'",
+            "  Write-Output $e",
+            f"  Write-Output '{WinrmPriv.err_end}'",
+            f"  Write-Output ('{WinrmPriv.code_prefix}' + $c)",
+            "} catch {",
+            "  $errMsg = $_.Exception.Message",
+            "  $id = [Security.Principal.WindowsIdentity]::GetCurrent()",
+            "  $pr = New-Object Security.Principal.WindowsPrincipal($id)",
+            "  $isAdmin = $pr.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)",
+            "  $groups = ''",
+            "  try { $groups = (whoami /groups /fo csv 2>$null) -join \"`n\" } catch {}",
+            "  $inAdminGroup = $groups -match 'S-1-5-32-544'",
+            "  $integrity = if ($groups -match 'S-1-16-16384') { 'System' } elseif ($groups -match 'S-1-16-12288') { 'High' } elseif ($groups -match 'S-1-16-8192') { 'Medium' } elseif ($groups -match 'S-1-16-4096') { 'Low' } else { 'Unknown' }",
+            "  $policy = $null",
+            "  try { $policy = (Get-ItemProperty -Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System' -Name LocalAccountTokenFilterPolicy -ErrorAction Stop).LocalAccountTokenFilterPolicy } catch {}",
+            "  $diag = @{",
+            f"    '{WinrmPriv.key_user}' = $id.Name",
+            f"    '{WinrmPriv.key_is_admin}' = $isAdmin",
+            f"    '{WinrmPriv.key_in_admin_group}' = $inAdminGroup",
+            f"    '{WinrmPriv.key_integrity}' = $integrity",
+            f"    '{WinrmPriv.key_uac_policy}' = $policy",
+            "  } | ConvertTo-Json -Compress",
+            f"  Write-Output '{WinrmPriv.diag_begin}'",
+            "  Write-Output $diag",
+            f"  Write-Output '{WinrmPriv.diag_end}'",
+            f"  Write-Output '{WinrmPriv.err_begin}'",
+            "  Write-Output $errMsg",
+            f"  Write-Output '{WinrmPriv.err_end}'",
+            f"  Write-Output '{WinrmPriv.code_prefix}1'",
+            "} finally {",
+            "  Unregister-ScheduledTask -TaskName $task -Confirm:$false -ErrorAction SilentlyContinue | Out-Null",
+            "  Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue",
+            "}",
+        ])
+        return "\n".join(lines)
+
+    @classmethod
+    def parse_result(cls, text: str, err: str, code: int, info: ServerInfo) -> tuple[str, str, int, str]:
+        rest, probe = WinrmPrivilege.parse_probe(text or "")
+        rest, out_block = WinrmPrivilege._extract_block(rest, WinrmPriv.out_begin, WinrmPriv.out_end)
+        rest, err_block = WinrmPrivilege._extract_block(rest, WinrmPriv.err_begin, WinrmPriv.err_end)
+        parsed_code = code
+        for line in rest.splitlines():
+            stripped = line.strip()
+            if stripped.startswith(WinrmPriv.code_prefix):
+                raw_code = stripped[len(WinrmPriv.code_prefix):].strip()
+                try:
+                    parsed_code = int(raw_code)
+                except ValueError:
+                    parsed_code = 1
+                break
+        final_out = out_block if out_block is not None else ("" if probe is not None else rest)
+        final_err = err_block if err_block is not None else err
+        if err and err_block and err.strip() not in err_block:
+            final_err = f"{err_block}\n{err}".strip()
+        hint = ""
+        if probe is not None:
+            hint = WinrmPrivilege.probe_hint(probe, info)
+        elif parsed_code != 0:
+            hint = WinrmPrivilege.exec_hint(final_out, final_err, info, elevated=True)
+        return final_out, final_err, parsed_code, hint
+
+    @classmethod
+    def run(cls, link: PypsrpLink, info: ServerInfo, command: str, shell: str, opts: dict) -> tuple[str, str, int, str]:
+        user = str(opts.get(Field.elevate_user) or info.username)
+        password = str(opts.get(Field.elevate_password) if opts.get(Field.elevate_password) is not None else info.password)
+        script = cls.build_script(command, shell, user, password, cls.timeout(opts))
+        out, err, code = link.run_ps(script)
+        return cls.parse_result(out, err, code, info)
+
+
 class WinrmSession:
     def __init__(self, info: ServerInfo, origin: Origin, link: PypsrpLink | None = None, max_output_bytes: int | None = None):
         self.id = uuid.uuid4().hex
@@ -85,9 +327,13 @@ class WinrmSession:
             self.log.info("winrm connect ok ip=%s session=%s", self.info.ip, self.id)
             return self.view().data()
         except Exception as exc:
+            hint = WinrmPrivilege.connect_hint(str(exc), self.info)
+            reason = f"{exc} | {hint}" if hint else str(exc)
             self.status = SessionStatus.failed
-            self.reason = str(exc)
+            self.reason = reason
             self.log.exception("winrm connect failed ip=%s session=%s", self.info.ip, self.id)
+            if hint:
+                raise RuntimeError(reason) from exc
             raise
 
     def view(self) -> SessionView:
@@ -133,6 +379,7 @@ class WinrmSession:
         shell = str(opts.get(Field.shell, WinrmDefault.shell))
         if shell not in WinrmShell.values:
             raise ValueError(Msg.bad_shell)
+        elevate = WinrmElevate.enabled(opts)
         cmd = CommandInfo(
             command_id=uuid.uuid4().hex,
             command=command,
@@ -141,19 +388,31 @@ class WinrmSession:
             start_seq=self.buf.seq,
         )
         self.commands[cmd.command_id] = cmd
-        self.log.info("winrm exec session=%s command=%s shell=%s", self.id, cmd.command_id, shell)
+        self.log.info(
+            "winrm exec session=%s command=%s shell=%s elevate=%s",
+            self.id, cmd.command_id, shell, elevate,
+        )
+        hint = ""
         try:
-            if shell == WinrmShell.cmd:
+            if elevate:
+                out, err, code, hint = WinrmElevate.run(self.link, self.info, command, shell, opts)
+            elif shell == WinrmShell.cmd:
                 out, err, code = self.link.run_cmd(command)
             else:
                 out, err, code = self.link.run_ps(command)
         except Exception as exc:
+            conn_hint = WinrmPrivilege.connect_hint(str(exc), self.info)
+            reason = f"{exc} | {conn_hint}" if conn_hint else str(exc)
             cmd.status = CommandStatus.failed
             cmd.ended_at = time.time()
-            cmd.reason = str(exc)
+            cmd.reason = reason
             self.status = SessionStatus.disconnected
-            self.reason = str(exc)
+            self.reason = reason
+            if conn_hint:
+                raise RuntimeError(reason) from exc
             raise
+        if not elevate and code != 0:
+            hint = WinrmPrivilege.exec_hint(out, err, self.info, elevated=False)
         self.errors[cmd.command_id] = err
         self.buf.add(out)
         cmd.exit_code = code
@@ -167,6 +426,8 @@ class WinrmSession:
         data[Field.stderr] = err
         data[Field.ok] = code == 0
         data[Field.shell] = shell
+        if hint:
+            data[Field.hint] = hint
         return data
 
     def output(self, command_id: str | None, cursor: int, limit: int, raw_output: bool = False) -> dict:
@@ -216,24 +477,38 @@ class WinrmSession:
 
 class WinrmOnce:
     @staticmethod
-    def run(info: ServerInfo, command: str, opts: dict) -> dict:
+    def run(info: ServerInfo, command: str, opts: dict, link: PypsrpLink | None = None) -> dict:
         shell = str(opts.get(Field.shell, WinrmDefault.shell))
         if shell not in WinrmShell.values:
             raise ValueError(Msg.bad_shell)
-        link = PypsrpLink(info)
+        elevate = WinrmElevate.enabled(opts)
+        owned = link is None
+        conn = link or PypsrpLink(info)
+        hint = ""
         try:
-            link.open()
-            if shell == WinrmShell.cmd:
-                out, err, code = link.run_cmd(command)
+            if owned:
+                conn.open()
+            if elevate:
+                out, err, code, hint = WinrmElevate.run(conn, info, command, shell, opts)
+            elif shell == WinrmShell.cmd:
+                out, err, code = conn.run_cmd(command)
             else:
-                out, err, code = link.run_ps(command)
+                out, err, code = conn.run_ps(command)
+        except Exception as exc:
+            conn_hint = WinrmPrivilege.connect_hint(str(exc), info)
+            if conn_hint:
+                raise RuntimeError(f"{exc} | {conn_hint}") from exc
+            raise
         finally:
-            link.close()
+            if owned:
+                conn.close()
+        if not elevate and code != 0:
+            hint = WinrmPrivilege.exec_hint(out, err, info, elevated=False)
         raw = Flags.on(opts.get(Field.raw_output), False)
         if not raw:
             out = OutputSanitizer.clean(out)
             err = OutputSanitizer.clean(err)
-        return {
+        data = {
             Field.ip: info.ip,
             Field.name: info.name,
             Field.port: info.port,
@@ -247,6 +522,9 @@ class WinrmOnce:
             Field.status: CommandStatus.done.value,
             Field.ok: code == 0,
         }
+        if hint:
+            data[Field.hint] = hint
+        return data
 
 
 class WinrmTransfer:
@@ -258,7 +536,13 @@ class WinrmTransfer:
     def run(self, local_path: str, remote_path: str, upload: bool) -> dict:
         if self.link is None:
             self.link = PypsrpLink(self.info)
-            self.link.open()
+            try:
+                self.link.open()
+            except Exception as exc:
+                hint = WinrmPrivilege.connect_hint(str(exc), self.info)
+                if hint:
+                    raise RuntimeError(f"{exc} | {hint}") from exc
+                raise
         started = time.perf_counter()
         try:
             if upload:

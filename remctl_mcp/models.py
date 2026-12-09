@@ -37,6 +37,7 @@ class ServerInfo:
     auth: str = Auth.ntlm
     key_path: str = ""
     use_agent: bool = False
+    configuration_name: str = ""
     tag: str = ""
     name: str = ""
 
@@ -63,6 +64,8 @@ class ServerInfo:
             row[Field.key_path] = self.key_path
         if self.use_agent:
             row[Field.use_agent] = self.use_agent
+        if self.configuration_name:
+            row[Field.configuration_name] = self.configuration_name
         return row
 
     def public(self) -> dict:
@@ -81,6 +84,8 @@ class ServerInfo:
             row[Field.key_path] = self.key_path
         if self.use_agent:
             row[Field.use_agent] = self.use_agent
+        if self.configuration_name:
+            row[Field.configuration_name] = self.configuration_name
         return row
 
     @classmethod
@@ -100,6 +105,7 @@ class ServerInfo:
             auth=str(data.get(Field.auth, Auth.ntlm)),
             key_path=str(data.get(Field.key_path, "")),
             use_agent=bool(data.get(Field.use_agent, False)),
+            configuration_name=str(data.get(Field.configuration_name, "")),
             tag=tag,
             name=name,
         )

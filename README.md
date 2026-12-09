@@ -98,6 +98,17 @@ bash setup.sh        # Linux / macOS
 | `REMCTL_MCP_SERVICE_HOST` | `127.0.0.1` | 后台守护监听地址（仅 daemon 模式） |
 | `REMCTL_MCP_SERVICE_PORT` | `8765` | 后台守护监听端口（仅 daemon 模式） |
 
+## WinRM 管理员权限与提权说明
+
+WinRM 在 Windows 上常见三类权限受限场景，`remctl-mcp` 在不新增 MCP 工具的前提下通过可选参数与自动诊断覆盖：
+
+1. **自定义受控提权/JEA 端点（`configuration_name`）**：在 `remctl_host_upsert` 或 `remctl_exec` 中传入 `configuration_name`（如 `ElevatedPS`），`RunspacePool` 会连接目标机预先注册的 PSSessionConfiguration 端点，适用于普通账号（`Remote Management Users`）或不想全局放开 UAC 的场景。目标机管理员一次性配置示例：
+   ```powershell
+   Register-PSSessionConfiguration -Name ElevatedPS -RunAsCredential (Get-Credential) -Force
+   ```
+2. **提权执行模式（`elevate=true`）**：在 `remctl_exec`、`remctl_session_send` 或 `remctl_host_upsert(commands=...)` 中传入 `elevate=true`（可选 `elevate_user` / `elevate_password`，支持 `SYSTEM`），通过临时 `RunLevel Highest` 计划任务执行并回收标准输出、错误输出和退出码，随后自动清理任务与临时文件，可解决 WinRM 网络登录（Network Logon）与二跳限制。
+3. **自动权限诊断（`hint`）**：当 WinRM 连接或命令遭遇 `401` / `Access is denied`，或 `elevate=true` 因当前令牌权限不足失败时，会自动探测并提示具体原因（如工作组本地管理员被 UAC 远程令牌过滤，需在目标机管理员 PowerShell 执行 `Set-ItemProperty -Path HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System -Name LocalAccountTokenFilterPolicy -Value 1 -Type DWord`）。
+
 ## 运行测试
 
 ```bash

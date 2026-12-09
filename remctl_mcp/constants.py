@@ -136,6 +136,56 @@ class WinrmDefault:
     operation_timeout = 120
     read_timeout = 180
     connect_timeout = 30
+    elevate_timeout = 120
+    system_accounts = ("system", "nt authority\\system", "localsystem")
+
+
+class WinrmPriv:
+    diag_begin = "===REMCTL_WINRM_DIAG_BEGIN==="
+    diag_end = "===REMCTL_WINRM_DIAG_END==="
+    out_begin = "===REMCTL_WINRM_OUT_BEGIN==="
+    out_end = "===REMCTL_WINRM_OUT_END==="
+    err_begin = "===REMCTL_WINRM_ERR_BEGIN==="
+    err_end = "===REMCTL_WINRM_ERR_END==="
+    code_prefix = "===REMCTL_WINRM_CODE==="
+    access_denied_pattern = (
+        r"(?i)(access is denied|unauthorized|0x80070005|401|拒绝访问|"
+        r"requires elevation|requested operation requires elevation|"
+        r"unauthorizedaccessexception|privilegenotheldexception|"
+        r"must be run as an administrator|需要提升)"
+    )
+    key_user = "user"
+    key_is_admin = "is_admin"
+    key_in_admin_group = "in_admin_group"
+    key_integrity = "integrity"
+    key_uac_policy = "uac_remote_policy"
+    hint_uac_filtered = (
+        "WinRM 令牌被 Windows UAC 远程限制过滤（LocalAccountTokenFilterPolicy != 1），"
+        "本地管理员权限已被剥离为 Medium 完整性。"
+        "请在目标机管理员 PowerShell 执行："
+        "Set-ItemProperty -Path HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System "
+        "-Name LocalAccountTokenFilterPolicy -Value 1 -Type DWord；"
+        "或改用内置 Administrator，或在目标机注册 RunAs 端点后通过 configuration_name 连接。"
+    )
+    hint_non_admin = (
+        "当前 WinRM 账号不属于 Administrators 组，无法直接提权。"
+        "请在目标机管理员 PowerShell 注册受控提权端点："
+        "Register-PSSessionConfiguration -Name ElevatedPS -RunAsCredential (Get-Credential) -Force，"
+        "并在 remctl 中配置 configuration_name='ElevatedPS' 连接（或改用管理员凭据）。"
+    )
+    hint_connect_denied = (
+        "WinRM 认证或端点权限被拒绝。常见原因："
+        "1) 工作组本地管理员受 UAC 远程限制（需在目标机设 LocalAccountTokenFilterPolicy=1）；"
+        "2) 账号不在 Administrators 或 Remote Management Users 组；"
+        "3) 目标机需指定自定义 configuration_name（RunAs/JEA 端点）或切换 auth（ntlm/credssp/negotiate/basic）。"
+    )
+    hint_exec_denied = (
+        "WinRM 命令因权限不足失败。如账号已有管理权限但受网络登录/二跳限制，可重试并传 elevate=true；"
+        "如令牌被 UAC 过滤或为普通用户，请在目标机设置 LocalAccountTokenFilterPolicy=1 或配置 RunAs 端点（configuration_name）。"
+    )
+    hint_elevate_failed = (
+        "WinRM 提权任务执行失败。请检查目标机 Task Scheduler 服务、账号权限或改用 configuration_name / auth='credssp'。"
+    )
 
 
 class WinrmShell:
@@ -316,6 +366,11 @@ class Field:
     start_line = "start_line"
     limit_lines = "limit_lines"
     has_more = "has_more"
+    configuration_name = "configuration_name"
+    elevate = "elevate"
+    elevate_user = "elevate_user"
+    elevate_password = "elevate_password"
+    hint = "hint"
 
 
 class LiveEnv:

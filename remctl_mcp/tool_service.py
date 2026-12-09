@@ -87,6 +87,7 @@ class ToolApi:
             commands = args.get(Field.commands)
             if commands is not None:
                 self.manager.parse_commands(commands, args)
+            cfg_name = str(args[Field.configuration_name]) if Field.configuration_name in args and args[Field.configuration_name] is not None else None
             data = self.manager.upsert(
                 str(args[Field.ip]),
                 port,
@@ -99,6 +100,7 @@ class ToolApi:
                 Flags.on(args.get(Field.use_agent), False),
                 str(args.get(Field.tag, "")),
                 str(args[Field.rename_from]) if args.get(Field.rename_from) else None,
+                cfg_name,
             )
             if commands:
                 info = self.manager.store.get(data[Field.name])
@@ -179,6 +181,7 @@ class ToolApi:
                     auth=self.auth(args),
                     key_path=str(args.get(Field.key_path, "")),
                     use_agent=Flags.on(args.get(Field.use_agent), False),
+                    configuration_name=str(args.get(Field.configuration_name, "")),
                 )
                 results = self.manager.once_many(info, commands, args)
                 return {
